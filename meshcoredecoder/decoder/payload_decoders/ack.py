@@ -60,21 +60,46 @@ class AckPayloadDecoder:
                     value=checksum
                 ))
 
-            # Any additional data (if present)
-            if options.get('include_segments') and len(payload) > 4:
-                segments.append(PayloadSegment(
-                    name='Additional Data',
-                    description='Extra data in Ack payload',
-                    start_byte=segment_offset + 4,
-                    end_byte=segment_offset + len(payload) - 1,
-                    value=bytes_to_hex(payload[4:])
-                ))
+            # Firmware v1.13+ (BaseChatMesh): byte 4 = extended attempt number (0 unless attempt > 3),
+            # byte 5 = random byte to keep the packet hash unique. Anything beyond is unexpected.
+            extended_attempt = payload[4] if len(payload) >= 5 else None
+            random_byte = payload[5] if len(payload) >= 6 else None
+            extra_data = bytes_to_hex(payload[6:]) if len(payload) > 6 else None
+
+            if options.get('include_segments'):
+                if extended_attempt is not None:
+                    segments.append(PayloadSegment(
+                        name='Extended Attempt',
+                        description=f'Attempt number when > 3, else 0: {extended_attempt}',
+                        start_byte=segment_offset + 4,
+                        end_byte=segment_offset + 4,
+                        value=f'{extended_attempt:02X}'
+                    ))
+                if random_byte is not None:
+                    segments.append(PayloadSegment(
+                        name='Random',
+                        description='Random byte so repeated ACKs get unique packet hashes',
+                        start_byte=segment_offset + 5,
+                        end_byte=segment_offset + 5,
+                        value=f'{random_byte:02X}'
+                    ))
+                if extra_data:
+                    segments.append(PayloadSegment(
+                        name='Additional Data',
+                        description='Unexpected extra data in Ack payload',
+                        start_byte=segment_offset + 6,
+                        end_byte=segment_offset + len(payload) - 1,
+                        value=extra_data
+                    ))
 
             result = AckPayload(
                 payload_type=PayloadType.Ack,
                 version=PayloadVersion.Version1,
                 is_valid=True,
-                checksum=checksum
+                checksum=checksum,
+                extended_attempt=extended_attempt,
+                random_byte=random_byte,
+                extra_data=extra_data
             )
 
             if options.get('include_segments'):

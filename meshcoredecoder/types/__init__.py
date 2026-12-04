@@ -1,6 +1,7 @@
 """Type definitions"""
 from .enums import (
-    RouteType, PayloadType, PayloadVersion, DeviceRole, AdvertFlags, RequestType
+    RouteType, PayloadType, PayloadVersion, DeviceRole, AdvertFlags, RequestType,
+    AnonRequestType, TextType
 )
 from .crypto import CryptoKeyStore, DecryptionOptions, DecryptionResult, ValidationResult
 from .packet import DecodedPacket, PacketStructure, PacketSegment, PayloadSegment, HeaderBreakdown
@@ -8,6 +9,7 @@ from .packet import DecodedPacket, PacketStructure, PacketSegment, PayloadSegmen
 __all__ = [
     # Enums
     'RouteType', 'PayloadType', 'PayloadVersion', 'DeviceRole', 'AdvertFlags', 'RequestType',
+    'AnonRequestType', 'TextType',
     # Crypto
     'CryptoKeyStore', 'DecryptionOptions', 'DecryptionResult', 'ValidationResult',
     # Packet

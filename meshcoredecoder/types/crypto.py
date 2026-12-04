@@ -36,11 +36,17 @@ class DecryptionOptions:
         self,
         key_store: Optional[CryptoKeyStore] = None,
         attempt_decryption: bool = True,  # default: true if keyStore provided
-        include_raw_ciphertext: bool = True  # default: true
+        include_raw_ciphertext: bool = True,  # default: true
+        transport_scope_names: Optional[List[str]] = None,
     ):
         self.key_store = key_store
         self.attempt_decryption = attempt_decryption if key_store else False
         self.include_raw_ciphertext = include_raw_ciphertext
+        self.transport_scope_names = (
+            [s for s in transport_scope_names if s and str(s).strip()]
+            if transport_scope_names
+            else None
+        )
 
 
 class DecryptionResult:

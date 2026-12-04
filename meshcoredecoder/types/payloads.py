@@ -3,8 +3,24 @@ Payload type definitions.
 Reference: docs/payloads.md
 """
 
+from enum import Enum
 from typing import Dict, Optional, List, Any
 from .enums import PayloadType, PayloadVersion, DeviceRole, RequestType
+
+
+def json_safe(value: Any) -> Any:
+    """Make decoded values JSON-serializable: bytes -> uppercase hex, enums -> their value."""
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value).hex().upper()
+    if isinstance(value, Enum):
+        return value.value
+    if isinstance(value, dict):
+        return {k: json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [json_safe(v) for v in value]
+    if hasattr(value, 'to_dict'):
+        return value.to_dict()
+    return value
 
 
 class BasePayload:
@@ -20,6 +36,8 @@ class BasePayload:
         self.version = version
         self.is_valid = is_valid
         self.errors = errors or []
+        # Set by decoders of encrypted payloads when a key was available but decryption failed
+        self.decryption_error: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary for JSON serialization"""
@@ -30,6 +48,8 @@ class BasePayload:
         }
         if self.errors:
             result['errors'] = self.errors
+        if self.decryption_error:
+            result['decryptionError'] = self.decryption_error
         return result
 
 
@@ -80,9 +100,11 @@ class AdvertPayload(BasePayload):
         if self.app_data.get('location'):
             result['appData']['location'] = self.app_data['location']
 
-        # Add battery voltage if present
-        if self.app_data.get('battery_voltage') is not None:
-            result['appData']['batteryVoltage'] = self.app_data['battery_voltage']
+        # Add reserved feature fields if present
+        if self.app_data.get('feature1') is not None:
+            result['appData']['feature1'] = self.app_data['feature1']
+        if self.app_data.get('feature2') is not None:
+            result['appData']['feature2'] = self.app_data['feature2']
 
         # Add name if present
         if self.app_data.get('name'):
@@ -100,6 +122,7 @@ class TracePayload(BasePayload):
         flags: int,
         path_hashes: List[str],
         snr_values: Optional[List[float]] = None,
+        path_hash_size: int = 1,
         **kwargs
     ):
         super().__init__(**kwargs)
@@ -108,6 +131,7 @@ class TracePayload(BasePayload):
         self.flags = flags
         self.path_hashes = path_hashes
         self.snr_values = snr_values or []
+        self.path_hash_size = path_hash_size  # bytes per hop hash: 1 << (flags & 0x03)
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary for JSON serialization"""
@@ -116,6 +140,7 @@ class TracePayload(BasePayload):
             'traceTag': self.trace_tag,
             'authCode': self.auth_code,
             'flags': self.flags,
+            'pathHashSize': self.path_hash_size,
             'pathHashes': self.path_hashes
         })
 
@@ -154,6 +179,7 @@ class GroupTextPayload(BasePayload):
         ciphertext: str,
         ciphertext_length: int,
         decrypted: Optional[Dict[str, Any]] = None,
+        decryption_error: Optional[str] = None,
         **kwargs
     ):
         super().__init__(**kwargs)
@@ -162,6 +188,20 @@ class GroupTextPayload(BasePayload):
         self.ciphertext = ciphertext
         self.ciphertext_length = ciphertext_length
         self.decrypted = decrypted
+        self.decryption_error = decryption_error
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Convert to dictionary for JSON serialization"""
+        result = super().to_dict()
+        result.update({
+            'channelHash': self.channel_hash,
+            'cipherMac': self.cipher_mac,
+            'ciphertext': self.ciphertext,
+            'ciphertextLength': self.ciphertext_length,
+        })
+        if self.decrypted:
+            result['decrypted'] = json_safe(self.decrypted)
+        return result
 
 
 class GroupDataPayload(BasePayload):
@@ -173,6 +213,7 @@ class GroupDataPayload(BasePayload):
         ciphertext: str,
         ciphertext_length: int,
         decrypted: Optional[Dict[str, Any]] = None,
+        decryption_error: Optional[str] = None,
         **kwargs
     ):
         super().__init__(**kwargs)
@@ -181,6 +222,20 @@ class GroupDataPayload(BasePayload):
         self.ciphertext = ciphertext
         self.ciphertext_length = ciphertext_length
         self.decrypted = decrypted
+        self.decryption_error = decryption_error
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Convert to dictionary for JSON serialization"""
+        result = super().to_dict()
+        result.update({
+            'channelHash': self.channel_hash,
+            'cipherMac': self.cipher_mac,
+            'ciphertext': self.ciphertext,
+            'ciphertextLength': self.ciphertext_length,
+        })
+        if self.decrypted:
+            result['decrypted'] = json_safe(self.decrypted)
+        return result
 
 
 class RequestPayload(BasePayload):
@@ -222,7 +277,7 @@ class RequestPayload(BasePayload):
         if self.request_data:
             result['requestData'] = self.request_data
         if self.decrypted:
-            result['decrypted'] = self.decrypted
+            result['decrypted'] = json_safe(self.decrypted)
         return result
 
 
@@ -246,6 +301,20 @@ class TextMessagePayload(BasePayload):
         self.ciphertext_length = ciphertext_length
         self.decrypted = decrypted
 
+    def to_dict(self) -> Dict[str, Any]:
+        """Convert to dictionary for JSON serialization"""
+        result = super().to_dict()
+        result.update({
+            'destinationHash': self.destination_hash,
+            'sourceHash': self.source_hash,
+            'cipherMac': self.cipher_mac,
+            'ciphertext': self.ciphertext,
+            'ciphertextLength': self.ciphertext_length,
+        })
+        if self.decrypted:
+            result['decrypted'] = json_safe(self.decrypted)
+        return result
+
 
 class AnonRequestPayload(BasePayload):
     """Anonymous request payload"""
@@ -267,16 +336,79 @@ class AnonRequestPayload(BasePayload):
         self.ciphertext_length = ciphertext_length
         self.decrypted = decrypted
 
+    def to_dict(self) -> Dict[str, Any]:
+        """Convert to dictionary for JSON serialization"""
+        result = super().to_dict()
+        result.update({
+            'destinationHash': self.destination_hash,
+            'senderPublicKey': self.sender_public_key,
+            'cipherMac': self.cipher_mac,
+            'ciphertext': self.ciphertext,
+            'ciphertextLength': self.ciphertext_length,
+        })
+        if self.decrypted:
+            result['decrypted'] = json_safe(self.decrypted)
+        return result
+
 
 class AckPayload(BasePayload):
-    """Acknowledgment payload"""
+    """Acknowledgment payload.
+
+    Firmware v1.13+ sends 6 bytes: checksum(4) + extended attempt(1) + random(1).
+    Older firmware sends just the 4-byte checksum.
+    """
     def __init__(
         self,
         checksum: str,
+        extended_attempt: Optional[int] = None,
+        random_byte: Optional[int] = None,
+        extra_data: Optional[str] = None,
         **kwargs
     ):
         super().__init__(**kwargs)
         self.checksum = checksum
+        self.extended_attempt = extended_attempt
+        self.random_byte = random_byte
+        self.extra_data = extra_data
+
+    def to_dict(self) -> Dict[str, Any]:
+        result = super().to_dict()
+        result['checksum'] = self.checksum
+        if self.extended_attempt is not None:
+            result['extendedAttempt'] = self.extended_attempt
+        if self.random_byte is not None:
+            result['randomByte'] = self.random_byte
+        if self.extra_data:
+            result['extraData'] = self.extra_data
+        return result
+
+
+class MultipartPayload(BasePayload):
+    """Multipart payload: header(1) = remaining(upper 4 bits) | inner_type(lower 4 bits), then inner payload."""
+    def __init__(
+        self,
+        remaining: int,
+        inner_type: int,
+        inner_payload_hex: str,
+        inner_decoded: Optional[BasePayload] = None,
+        **kwargs
+    ):
+        super().__init__(**kwargs)
+        self.remaining = remaining
+        self.inner_type = inner_type
+        self.inner_payload_hex = inner_payload_hex
+        self.inner_decoded = inner_decoded
+
+    def to_dict(self) -> Dict[str, Any]:
+        result = super().to_dict()
+        result.update({
+            'remaining': self.remaining,
+            'innerType': self.inner_type,
+            'innerPayload': self.inner_payload_hex,
+        })
+        if self.inner_decoded is not None and hasattr(self.inner_decoded, 'to_dict'):
+            result['innerDecoded'] = self.inner_decoded.to_dict()
+        return result
 
 
 class PathPayload(BasePayload):
@@ -304,6 +436,26 @@ class PathPayload(BasePayload):
         self.cipher_mac = cipher_mac
         self.ciphertext = ciphertext
         self.decrypted = decrypted
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Convert to dictionary for JSON serialization"""
+        result = super().to_dict()
+        result.update({
+            'destinationHash': self.destination_hash,
+            'sourceHash': self.source_hash,
+            'cipherMac': self.cipher_mac,
+            'ciphertext': self.ciphertext,
+        })
+        if self.decrypted:
+            result.update({
+                'pathLength': self.path_length,
+                'pathHashes': self.path_hashes,
+                'extraType': self.extra_type,
+                'extraData': self.extra_data,
+            })
+        if self.decrypted:
+            result['decrypted'] = json_safe(self.decrypted)
+        return result
 
 
 class NeighborEntry:
@@ -397,7 +549,7 @@ class ResponsePayload(BasePayload):
             result['tag'] = self.tag
 
         if self.decrypted:
-            result['decrypted'] = self.decrypted
+            result['decrypted'] = json_safe(self.decrypted)
 
         if self.neighbors:
             result['neighbors'] = [neighbor.to_dict() for neighbor in self.neighbors]

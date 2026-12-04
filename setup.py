@@ -16,7 +16,7 @@ all_packages = find_packages()
 
 setup(
     name="meshcoredecoder",
-    version="0.3.2",
+    version="0.4.0",
     author="Chris Davis",
     author_email="chrisdavis2110@gmail.com",
     description="Complete Python implementation of the MeshCore Packet Decoder",
@@ -43,7 +43,7 @@ setup(
     install_requires=[
         "pycryptodome>=3.19.0",
         "cryptography>=41.0.0",
-        "click>=8.1.0",
+        "PyNaCl>=1.5.0",
     ],
     entry_points={
         "console_scripts": [

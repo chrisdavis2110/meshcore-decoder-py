@@ -10,6 +10,7 @@ from ...types.payloads import AnonRequestPayload
 from ...types.packet import PayloadSegment
 from ...types.enums import PayloadType, PayloadVersion
 from ...types.crypto import DecryptionOptions
+from ._options import split_options, can_decrypt
 from ...utils.hex import byte_to_hex, bytes_to_hex, hex_to_bytes
 from ...crypto.channel_crypto import ChannelCrypto
 
@@ -21,21 +22,8 @@ class AnonRequestPayloadDecoder:
         options: Optional[Dict[str, Any]] = None
     ) -> Optional[AnonRequestPayload]:
         """Decode an AnonRequest payload with optional decryption"""
-        if options is None:
-            options = {}
-
-        # Handle DecryptionOptions object
-        decryption_options = None
-        if isinstance(options, DecryptionOptions):
-            decryption_options = options
-            options = {'include_segments': False}
-        elif isinstance(options, dict) and 'key_store' in options:
-            # Convert dict to DecryptionOptions if it has key_store
-            decryption_options = DecryptionOptions(
-                key_store=options.get('key_store'),
-                attempt_decryption=options.get('attempt_decryption', True),
-                include_raw_ciphertext=options.get('include_raw_ciphertext', True)
-            )
+        decryption_options, include_segments, segment_offset = split_options(options)
+        options = {'include_segments': include_segments, 'segment_offset': segment_offset}
 
         try:
             # docs/payloads.md: AnonRequest = dest_hash(1) + public_key(32) + cipher MAC(2) + ciphertext.
@@ -136,7 +124,7 @@ class AnonRequestPayloadDecoder:
 
             # Attempt decryption if key store is provided
             # For anonymous requests, we use the sender's public key from the packet
-            if decryption_options and decryption_options.key_store and decryption_options.attempt_decryption:
+            if can_decrypt(decryption_options):
                 key_store = decryption_options.key_store
                 node_keys = key_store.node_keys if hasattr(key_store, 'node_keys') else {}
 

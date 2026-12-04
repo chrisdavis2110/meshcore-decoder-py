@@ -21,18 +21,15 @@ def number_to_hex(num: int, pad_length: int = 8) -> str:
 
 
 def hex_to_bytes(hex_string: str) -> bytes:
-    """Convert hex string to bytes"""
-    # Remove any whitespace and convert to uppercase
-    clean_hex = hex_string.replace(' ', '').upper()
+    """Convert hex string to bytes. Ignores all whitespace and an optional 0x prefix."""
+    clean_hex = ''.join(hex_string.split())
+    if clean_hex[:2].lower() == '0x':
+        clean_hex = clean_hex[2:]
 
-    # Validate hex string
-    if not all(c in '0123456789ABCDEF' for c in clean_hex):
-        raise ValueError(f"Invalid hex string: invalid characters")
+    if not all(c in '0123456789abcdefABCDEF' for c in clean_hex):
+        raise ValueError("Invalid hex string: invalid characters")
 
     if len(clean_hex) % 2 != 0:
         raise ValueError("Invalid hex string: odd length")
 
-    try:
-        return bytes.fromhex(clean_hex)
-    except ValueError as e:
-        raise ValueError(f"Invalid hex string: {e}")
+    return bytes.fromhex(clean_hex)

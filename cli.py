@@ -30,15 +30,35 @@ def print_formatted_packet(packet, keys: Optional[List[str]] = None):
                 print(f'   {error}')
     else:
         print('✅ Valid Packet')
+    for warning in getattr(packet, 'warnings', None) or []:
+        print(f'⚠️  {warning}')
 
     print(f'{bold("Message Hash:")} {packet.message_hash}')
+    if getattr(packet, 'packet_hash', None):
+        print(f'{bold("Packet Hash:")} {packet.packet_hash} (firmware)')
     print(f'{bold("Route Type:")} {get_route_type_name(packet.route_type)}')
+    if packet.transport_codes:
+        tc1, tc2 = packet.transport_codes[0], packet.transport_codes[1]
+        print(
+            f'{bold("Transport Codes:")} '
+            f'0x{tc1:04x} 0x{tc2:04x} (code 1 = region scope, code 2 = reserved)'
+        )
+    if packet.transport_scope_matches is not None:
+        msm = packet.transport_scope_matches
+        if len(msm) == 1:
+            print(f'{bold("Scope:")} {msm[0]}')
+        elif len(msm) > 1:
+            print(f'{bold("Scope:")} {", ".join(msm)} (ambiguous)')
+        else:
+            print(f'{bold("Scope:")} no match among provided --scope names')
     print(f'{bold("Payload Type:")} {get_payload_type_name(packet.payload_type)}')
     print(f'{bold("Total Bytes:")} {packet.total_bytes}')
 
-    # Path comes from the decoder (which applies path-length fallback for repeater-style adverts)
+    # path_length is the hop count; each hop is path_hash_size bytes (1 when not set)
     if packet.path_length and packet.path_length > 0:
-        print(f'{bold("Path Length:")} {packet.path_length} byte(s)')
+        hash_size = getattr(packet, 'path_hash_size', None) or 1
+        size_note = f' × {hash_size}-byte hashes' if hash_size > 1 else ''
+        print(f'{bold("Path Length:")} {packet.path_length} hop(s){size_note}')
     if packet.path and len(packet.path) > 0:
         print(f'{bold("Path:")} {" → ".join(packet.path)}')
 
@@ -78,8 +98,9 @@ def show_payload_details(payload):
             loc = advert.app_data['location']
             print(f'{bold("Location:")} {loc["latitude"]}, {loc["longitude"]}')
 
-        if advert.app_data.get('battery_voltage') is not None:
-            print(f'{bold("Battery Voltage:")} {advert.app_data["battery_voltage"]} V')
+        for key, label in (('feature1', 'Feature 1'), ('feature2', 'Feature 2')):
+            if advert.app_data.get(key) is not None:
+                print(f'{bold(label + ":")} {advert.app_data[key]} (0x{advert.app_data[key]:04x})')
 
         print(f'{bold("Timestamp:")} {datetime.fromtimestamp(advert.timestamp).isoformat()}')
         print(f'{bold("Signature:")} {advert.signature}')
@@ -102,8 +123,9 @@ def show_payload_details(payload):
         if advert.app_data.get('location'):
             loc = advert.app_data['location']
             print(f'  {bold("Location:")} {loc["latitude"]}, {loc["longitude"]}')
-        if advert.app_data.get('battery_voltage') is not None:
-            print(f'  {bold("Battery Voltage:")} {advert.app_data["battery_voltage"]} V')
+        for key, label in (('feature1', 'Feature 1'), ('feature2', 'Feature 2')):
+            if advert.app_data.get(key) is not None:
+                print(f'  {bold(label + ":")} {advert.app_data[key]} (0x{advert.app_data[key]:04x})')
 
     elif payload_type == PayloadType.GroupText:
         group_text = payload
@@ -126,9 +148,16 @@ def show_payload_details(payload):
             if decrypted.get('message'):
                 print(f'{bold("Message:")} {decrypted["message"]}')
         else:
-            print('\n🔒 Encrypted (channel shared key required)')
+            if getattr(group_text, 'decryption_error', None):
+                print(f'\n🔒 {bold("Decryption failed:")} {group_text.decryption_error}')
+                print(
+                    f'{bold("Note:")} A key was supplied for channel hash 0x{group_text.channel_hash}, '
+                    'but the ciphertext does not verify (truncated hex, different key than sender, or capture corruption).'
+                )
+            else:
+                print('\n🔒 Encrypted (channel shared key required)')
+                print(f'{bold("Note:")} To decrypt, provide channel shared key for hash 0x{group_text.channel_hash}')
             print(f'{bold("Ciphertext:")} {group_text.ciphertext[:64]}...')
-            print(f'{bold("Note:")} To decrypt, provide channel shared key for hash 0x{group_text.channel_hash}')
 
     elif payload_type == PayloadType.Request:
         request = payload
@@ -503,8 +532,9 @@ def show_payload_details(payload):
 
             txt_type_names = {
                 0: 'Plain Text',
-                1: 'CLI Command',
-                2: 'Signed Plain Text'
+                1: 'CLI Data',
+                2: 'Signed Plain Text',
+                3: 'CLI Command'
             }
             txt_type_name = txt_type_names.get(txt_type, f'Unknown ({txt_type})')
 
@@ -550,12 +580,15 @@ def show_payload_details(payload):
                 if decrypted.get('password'):
                     print(f'{bold("Password:")} {"*" * len(decrypted["password"])}')
 
-            elif req_type == 'request':
-                print(f'\n{bold("📋 Request Type:")} Regular Request')
-                if decrypted.get('request_type') is not None:
-                    print(f'{bold("Request Type:")} 0x{decrypted["request_type"]:02x}')
-                if decrypted.get('request_data'):
-                    print(f'{bold("Request Data:")} {bytes_to_hex(decrypted["request_data"])[:64]}...')
+            elif req_type == 'anon_request':
+                names = {'regions': 'Regions', 'owner_info': 'Owner Info', 'basic': 'Clock/Basic Status'}
+                name = names.get(decrypted.get('anon_request_name'), decrypted.get('anon_request_name'))
+                print(f'\n{bold("📋 Request Type:")} {name} (0x{decrypted["anon_request_type"]:02x})')
+                if decrypted.get('reply_path') is not None:
+                    reply_path = decrypted['reply_path']
+                    print(f'{bold("Reply Path:")} {" → ".join(reply_path) if reply_path else "(direct)"}')
+                if decrypted.get('error'):
+                    print(f'{bold("⚠️ Error:")} {decrypted["error"]}')
 
             else:
                 print(f'\n{bold("Request Type:")} {req_type}')
@@ -606,7 +639,7 @@ def show_payload_details(payload):
                 print(f'{bold("Extra Data:")} {path.extra_data[:64]}...')
         else:
             print('\n🔒 Encrypted (ECDH keys required)')
-            if hasattr(path, 'ciphertext'):
+            if getattr(path, 'ciphertext', None):
                 print(f'{bold("Ciphertext:")} {path.ciphertext[:64]}...')
             print(f'{bold("Note:")} To decrypt, provide --node-key and --peer-key (or --shared-secret)')
             if path.errors:
@@ -620,8 +653,10 @@ def show_payload_details(payload):
         if group_data.decrypted:
             print(f'{bold("🔓 Decrypted Datagram:")}')
             decrypted = group_data.decrypted
-            print(f'{bold("Timestamp:")} {datetime.fromtimestamp(decrypted.get("timestamp", 0)).isoformat()}')
-            print(f'{bold("Flags:")} 0x{decrypted.get("flags", 0):02x}')
+            print(f'{bold("Data Type:")} {decrypted.get("data_type_hex")} ({decrypted.get("data_type_name")})')
+            print(f'{bold("Data Length:")} {decrypted.get("data_len")} bytes')
+            if decrypted.get('error'):
+                print(f'{bold("⚠️ Error:")} {decrypted["error"]}')
 
             data_blob = decrypted.get('data', b'')
             if data_blob:
@@ -629,7 +664,10 @@ def show_payload_details(payload):
                 data_hex = bytes_to_hex(data_blob) if isinstance(data_blob, bytes) else str(data_blob)
                 print(f'{bold("Data:")} {data_hex[:64]}...')
         else:
-            print('🔒 Encrypted (no key available)')
+            if getattr(group_data, 'decryption_error', None):
+                print(f'🔒 {bold("Decryption failed:")} {group_data.decryption_error}')
+            else:
+                print('🔒 Encrypted (no key available)')
             print(f'{bold("Ciphertext:")} {group_data.ciphertext[:32]}...')
 
     elif payload_type == PayloadType.Ack:
@@ -642,6 +680,23 @@ def show_payload_details(payload):
             print(f'{bold("Description:")} CRC checksum of message timestamp, text, and sender pubkey')
         except ValueError:
             print(f'{bold("Checksum:")} {ack.checksum}')
+        if getattr(ack, 'extended_attempt', None) is not None:
+            print(f'{bold("Extended Attempt:")} {ack.extended_attempt}')
+        if getattr(ack, 'random_byte', None) is not None:
+            print(f'{bold("Random Byte:")} 0x{ack.random_byte:02x}')
+        if getattr(ack, 'extra_data', None):
+            print(f'{bold("Extra Data:")} {ack.extra_data}')
+
+    elif payload_type == PayloadType.Multipart:
+        multipart = payload
+        inner_name = get_payload_type_name(PayloadType(multipart.inner_type))
+        print(f'{bold("Remaining Packets:")} {multipart.remaining}')
+        print(f'{bold("Inner Type:")} {inner_name} (0x{multipart.inner_type:x})')
+        if multipart.inner_decoded is not None:
+            print(f'\n{bold("--- Inner Payload ---")}')
+            show_payload_details(multipart.inner_decoded)
+        elif multipart.inner_payload_hex:
+            print(f'{bold("Inner Payload:")} {multipart.inner_payload_hex}')
 
     elif payload_type == PayloadType.Trace:
         trace = payload
@@ -649,6 +704,7 @@ def show_payload_details(payload):
         print(f'{bold("Auth Code:")} {trace.auth_code}')
         if trace.flags is not None:
             print(f'{bold("Flags:")} 0x{trace.flags:02x}')
+        print(f'{bold("Path Hash Size:")} {getattr(trace, "path_hash_size", 1)} byte(s)')
 
         # Show path hashes if available
         if trace.path_hashes and len(trace.path_hashes) > 0:
@@ -894,10 +950,29 @@ def main():
     decode_parser.add_argument('-j', '--json', action='store_true', help='Output as JSON instead of formatted text')
     decode_parser.add_argument('-s', '--structure', action='store_true', help='Show detailed packet structure analysis')
     decode_parser.add_argument('--verify', action='store_true', help='Verify Ed25519 signatures (async)')
+    decode_parser.add_argument(
+        '--scope',
+        action='append',
+        dest='scopes',
+        metavar='NAME',
+        help=(
+            'Public / hashtag-style transport region name to match against transport_code_1 '
+            '(repeatable). Uses the same derivation as MeshCore auto regions; '
+            'private $ regions are skipped unless you add key support later.'
+        ),
+    )
 
     # Validate command
     validate_parser = subparsers.add_parser('validate', help='Validate packet format')
     validate_parser.add_argument('hex', help='Hex string to validate')
+
+    # Key commands
+    derive_parser = subparsers.add_parser('derive-key', help='Derive public key from a 64-byte MeshCore private key')
+    derive_parser.add_argument('private_key', help='Private key (128 hex chars)')
+
+    validate_key_parser = subparsers.add_parser('validate-key', help='Check that a public key matches a private key')
+    validate_key_parser.add_argument('private_key', help='Private key (128 hex chars)')
+    validate_key_parser.add_argument('public_key', help='Public key (64 hex chars)')
 
     args = parser.parse_args()
 
@@ -909,6 +984,30 @@ def main():
         decode_command(args)
     elif args.command == 'validate':
         validate_command(args)
+    elif args.command == 'derive-key':
+        derive_key_command(args)
+    elif args.command == 'validate-key':
+        validate_key_command(args)
+
+
+def derive_key_command(args):
+    """Handle derive-key command"""
+    from meshcoredecoder.crypto import derive_public_key
+    try:
+        print(derive_public_key(args.private_key))
+    except ValueError as error:
+        print(f'❌ {error}')
+        sys.exit(1)
+
+
+def validate_key_command(args):
+    """Handle validate-key command"""
+    from meshcoredecoder.crypto import validate_key_pair
+    if validate_key_pair(args.private_key, args.public_key):
+        print('✅ Key pair valid')
+    else:
+        print('❌ Public key does not match private key')
+        sys.exit(1)
 
 
 def decode_command(args):
@@ -935,10 +1034,11 @@ def decode_command(args):
         if args.node_keys and len(args.node_keys) > 0:
             for key_pair in args.node_keys:
                 try:
-                    if ':' not in key_pair:
+                    separator = ':' if ':' in key_pair else ','
+                    if separator not in key_pair:
                         print(f'Warning: Invalid node key format: {key_pair}. Expected format: public_key:private_key', file=sys.stderr)
                         continue
-                    pub_key, priv_key = key_pair.split(':', 1)
+                    pub_key, priv_key = key_pair.split(separator, 1)
                     # Clean up hex strings
                     pub_key = pub_key.replace(' ', '').replace('0x', '').replace('0X', '')
                     priv_key = priv_key.replace(' ', '').replace('0x', '').replace('0X', '')
@@ -989,8 +1089,12 @@ def decode_command(args):
         if key_store_data:
             key_store = MeshCoreKeyStore(key_store_data)
 
-        # Create decryption options
-        options = DecryptionOptions(key_store=key_store) if key_store else None
+        # Create decryption options (keys and/or transport scope names)
+        scope_names = getattr(args, 'scopes', None)
+        if key_store or scope_names:
+            options = DecryptionOptions(key_store=key_store, transport_scope_names=scope_names)
+        else:
+            options = None
 
         # Decode packet
         if args.verify:
@@ -1009,7 +1113,7 @@ def decode_command(args):
                     structure = MeshCoreDecoder.analyze_structure(clean_hex, options)
                 # Use to_dict() for proper serialization
                 packet_dict = packet.to_dict() if hasattr(packet, 'to_dict') else packet.__dict__
-                structure_dict = structure.__dict__ if hasattr(structure, '__dict__') else {}
+                structure_dict = structure.to_dict()
                 print(json.dumps({'packet': packet_dict, 'structure': structure_dict}, indent=2, default=str))
             else:
                 # Use to_dict() for proper serialization

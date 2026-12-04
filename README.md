@@ -37,7 +37,7 @@ pip install meshcoredecoder
 
 - `pycryptodome>=3.19.0` - Core cryptography (AES, HMAC)
 - `cryptography>=41.0.0` - Ed25519 signature support
-- `click>=8.1.0` - CLI improvements
+- `PyNaCl>=1.5.0` - Ed25519 → X25519 conversion (direct-message decryption) and key derivation
 
 ## Quick Start
 
@@ -245,14 +245,17 @@ from meshcoredecoder.types.crypto import DecryptionOptions
 from meshcoredecoder.crypto.key_manager import MeshCoreKeyStore
 from datetime import datetime
 
-# Create a key store with node keys
-# Format: PUBKEY:PRIVKEY or PUBKEY,PRIVKEY
-# The public key should match the sender's public key for decryption
+# Create a key store with YOUR node key pair and the PEER's public key.
+# Direct messages, requests and responses are encrypted with an ECDH secret
+# shared by the two nodes, so either side's private key works: decrypting a
+# response you received, or one your own node sent.
 key_store = MeshCoreKeyStore()
 key_store.add_node_key(
-    public_key='969605...',  # 32-byte Ed25519 public key (hex)
-    private_key='1010fe...'  # 64-byte Ed25519 private key (hex)
+    public_key='969605...',  # your 32-byte Ed25519 public key (hex)
+    private_key='1010fe...'  # your 64-byte MeshCore private key (hex)
 )
+key_store.add_peer_public_key('4852B6...')  # the other node's public key (hex)
+# (or, if you already have it: key_store.add_shared_secret(peer_public_key, shared_secret_hex))
 
 # Decode a Response packet with decryption
 response_hex = '06002E...'

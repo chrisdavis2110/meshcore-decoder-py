@@ -10,6 +10,8 @@ from ...types.payloads import RequestPayload
 from ...types.packet import PayloadSegment
 from ...types.enums import PayloadType, PayloadVersion, RequestType
 from ...types.crypto import DecryptionOptions
+from ._options import split_options, can_decrypt
+from ._peer_secrets import candidate_shared_secrets
 from ...utils.hex import bytes_to_hex, hex_to_bytes
 from ...crypto.channel_crypto import ChannelCrypto
 
@@ -21,21 +23,8 @@ class RequestPayloadDecoder:
         options: Optional[Dict[str, Any]] = None
     ) -> Optional[RequestPayload]:
         """Decode a Request payload"""
-        if options is None:
-            options = {}
-
-        # Handle DecryptionOptions object
-        decryption_options = None
-        if isinstance(options, DecryptionOptions):
-            decryption_options = options
-            options = {'include_segments': False}
-        elif isinstance(options, dict) and 'key_store' in options:
-            # Convert dict to DecryptionOptions if it has key_store
-            decryption_options = DecryptionOptions(
-                key_store=options.get('key_store'),
-                attempt_decryption=options.get('attempt_decryption', True),
-                include_raw_ciphertext=options.get('include_raw_ciphertext', True)
-            )
+        decryption_options, include_segments, segment_offset = split_options(options)
+        options = {'include_segments': include_segments, 'segment_offset': segment_offset}
 
         try:
             # docs/payloads.md: Request payload = dest_hash(1) + source_hash(1) + cipher MAC(2) + ciphertext.
@@ -139,111 +128,19 @@ class RequestPayloadDecoder:
                 ciphertext=ciphertext
             )
 
-            # Attempt decryption if key store is provided
-            if decryption_options and decryption_options.key_store and decryption_options.attempt_decryption:
-                # Try to decrypt using shared secrets or calculate from node keys
-                key_store = decryption_options.key_store
-
-                # First, try pre-stored shared secrets
-                shared_secrets = key_store.shared_secrets if hasattr(key_store, 'shared_secrets') else {}
-
-                # Also try to calculate shared secrets from node keys if we have them
-                # Note: This requires knowing the peer's public key, which we don't have from just the hash
-                # So we'll try all node keys we have
-                node_keys = key_store.node_keys if hasattr(key_store, 'node_keys') else {}
-
-                # Try all shared secrets first (most efficient)
-                for peer_pub_key, shared_secret_hex in shared_secrets.items():
-                    shared_secret = hex_to_bytes(shared_secret_hex)
-                    decryption_result = ChannelCrypto.decrypt_request_payload(
-                        ciphertext,
-                        cipher_mac,
-                        shared_secret
-                    )
-
+            # Attempt decryption if key store is provided (both directions; see _peer_secrets)
+            if can_decrypt(decryption_options):
+                last_error = None
+                for shared_secret in candidate_shared_secrets(
+                    decryption_options.key_store, destination_hash, source_hash
+                ):
+                    decryption_result = ChannelCrypto.decrypt_request_payload(ciphertext, cipher_mac, shared_secret)
                     if decryption_result.success and decryption_result.data:
                         RequestPayloadDecoder._apply_decrypted_data(result, decryption_result.data)
-                        break  # Stop trying once we find a working key
-
-                # If shared secrets didn't work, try calculating from node keys
-                # We need to match the source hash to a peer public key and calculate shared secret
-                if not result.decrypted and node_keys:
-                    # First, verify we have a node key that matches the destination hash
-                    # (we're the recipient, so our public key should match destination_hash)
-                    my_node_key = None
-                    destination_hash_byte = hex_to_bytes(destination_hash)[0]
-
-                    for my_pub_key_hex, my_priv_key_hex in node_keys.items():
-                        my_pub_key_bytes = hex_to_bytes(my_pub_key_hex)
-                        if len(my_pub_key_bytes) >= 1 and my_pub_key_bytes[0] == destination_hash_byte:
-                            my_node_key = (my_pub_key_hex, my_priv_key_hex)
-                            break
-
-                    # If we found our node key, try to find peer public keys that match source hash
-                    if my_node_key and hasattr(key_store, 'get_peers_by_hash'):
-                        my_pub_key_hex, my_priv_key_hex = my_node_key
-                        peer_pub_keys = key_store.get_peers_by_hash(source_hash)
-
-                        for peer_pub_key_hex in peer_pub_keys:
-                            # Calculate shared secret using ECDH
-                            shared_secret = ChannelCrypto.calculate_shared_secret(
-                                peer_pub_key_hex,
-                                my_priv_key_hex
-                            )
-
-                            if shared_secret:
-                                # Try to decrypt with this shared secret
-                                decryption_result = ChannelCrypto.decrypt_request_payload(
-                                    ciphertext,
-                                    cipher_mac,
-                                    shared_secret
-                                )
-
-                                if decryption_result.success and decryption_result.data:
-                                    RequestPayloadDecoder._apply_decrypted_data(result, decryption_result.data)
-                                    break
-
-                        # If no peer keys matched by hash, try all peer keys anyway
-                        # (in case of hash collision or if hash matching failed)
-                        if not result.decrypted and hasattr(key_store, 'peer_public_keys') and key_store.peer_public_keys:
-                            for peer_pub_key_hex in key_store.peer_public_keys:
-                                shared_secret = ChannelCrypto.calculate_shared_secret(
-                                    peer_pub_key_hex,
-                                    my_priv_key_hex
-                                )
-                                if shared_secret:
-                                    decryption_result = ChannelCrypto.decrypt_request_payload(
-                                        ciphertext,
-                                        cipher_mac,
-                                        shared_secret
-                                    )
-                                    if decryption_result.success and decryption_result.data:
-                                        RequestPayloadDecoder._apply_decrypted_data(result, decryption_result.data)
-                                        break
-                                if result.decrypted:
-                                    break
-
-                    # Also try if we have node keys but didn't match destination hash
-                    # (maybe the user provided the wrong node key, but we should still try)
-                    if not result.decrypted and node_keys and hasattr(key_store, 'peer_public_keys') and key_store.peer_public_keys:
-                        # Try all combinations of node keys and peer keys
-                        for my_pub_key_hex, my_priv_key_hex in node_keys.items():
-                            for peer_pub_key_hex in key_store.peer_public_keys:
-                                shared_secret = ChannelCrypto.calculate_shared_secret(
-                                    peer_pub_key_hex,
-                                    my_priv_key_hex
-                                )
-                                if shared_secret:
-                                    decryption_result = ChannelCrypto.decrypt_request_payload(
-                                        ciphertext,
-                                        cipher_mac,
-                                        shared_secret
-                                    )
-                                    if decryption_result.success and decryption_result.data:
-                                        RequestPayloadDecoder._apply_decrypted_data(result, decryption_result.data)
-                                        break
-                            if result.decrypted:
-                                break
+                        break
+                    last_error = decryption_result.error or last_error
+                if not result.decrypted:
+                    result.decryption_error = last_error or 'No key matches this source/destination hash pair'
 
             if options.get('include_segments'):
                 result.segments = segments
@@ -351,6 +248,34 @@ class RequestPayloadDecoder:
                 parsed['description'] = 'Get owner info (repeater firmware version, name, owner)'
                 parsed['raw'] = bytes_to_hex(request_data) if len(request_data) > 0 else ''
 
+            elif request_type == RequestType.SubscribeTelemetry:
+                # 0x08 - push_tag(4) + timeout_secs(2) + reserved(1) + min_deltas_len(1) + LPP min_deltas
+                if len(request_data) >= 8:
+                    push_tag = int.from_bytes(request_data[0:4], 'little')
+                    timeout_secs = int.from_bytes(request_data[4:6], 'little')
+                    min_deltas_len = request_data[7]
+                    min_deltas = request_data[8:8 + min_deltas_len]
+                    parsed['push_tag'] = push_tag
+                    parsed['push_tag_hex'] = f'0x{push_tag:08x}'
+                    parsed['timeout_secs'] = timeout_secs
+                    parsed['min_deltas_len'] = min_deltas_len
+                    parsed['min_deltas'] = bytes_to_hex(min_deltas)
+                    parsed['description'] = (
+                        f'Subscribe to telemetry push (tag 0x{push_tag:08x}, timeout {timeout_secs}s)'
+                    )
+                    if len(min_deltas) < min_deltas_len:
+                        parsed['error'] = (
+                            f'min_deltas truncated (expected {min_deltas_len} bytes, got {len(min_deltas)})'
+                        )
+                else:
+                    parsed['error'] = f'Request data too short (expected at least 8 bytes, got {len(request_data)})'
+                    parsed['raw'] = bytes_to_hex(request_data)
+
+            elif request_type == RequestType.UnsubscribeTelemetry:
+                # 0x09 - no body
+                parsed['description'] = 'Unsubscribe from telemetry push'
+                parsed['raw'] = bytes_to_hex(request_data) if len(request_data) > 0 else ''
+
             else:
                 # Unknown or Keepalive (deprecated)
                 parsed['raw'] = bytes_to_hex(request_data)
@@ -383,11 +308,8 @@ class RequestPayloadDecoder:
         # Update result with decrypted values
         result.timestamp = timestamp
 
-        # Map request type
-        try:
-            result.request_type = RequestType(request_type_val)
-        except ValueError:
-            result.request_type = RequestType.GetStats  # Default
+        # Map request type (unknown values are kept as Unknown_0xNN, not guessed)
+        result.request_type = RequestType(request_type_val)
 
         # Parse request data based on type
         parsed_request_data = RequestPayloadDecoder._parse_request_data(

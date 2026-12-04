@@ -10,6 +10,7 @@ from ...types.payloads import GroupDataPayload
 from ...types.packet import PayloadSegment
 from ...types.enums import PayloadType, PayloadVersion
 from ...types.crypto import DecryptionOptions
+from ._options import split_options, can_decrypt
 from ...utils.hex import byte_to_hex, bytes_to_hex
 from ...crypto.channel_crypto import ChannelCrypto
 
@@ -21,14 +22,10 @@ class GroupDataPayloadDecoder:
         options: Optional[DecryptionOptions] = None
     ) -> Optional[GroupDataPayload]:
         """Decode a GroupData payload with optional decryption"""
-        if options is None:
-            options = DecryptionOptions()
+        decryption_options, include_segments, segment_offset = split_options(options)
+        options = {'include_segments': include_segments, 'segment_offset': segment_offset}
 
         try:
-            segment_offset = 0
-            if isinstance(options, dict):
-                segment_offset = options.get('segment_offset', 0)
-
             if len(payload) < 3:
                 result = GroupDataPayload(
                     payload_type=PayloadType.GroupData,
@@ -41,7 +38,7 @@ class GroupDataPayloadDecoder:
                     ciphertext_length=0
                 )
 
-                if isinstance(options, dict) and options.get('include_segments'):
+                if include_segments:
                     result.segments = [PayloadSegment(
                         name='Invalid GroupData Data',
                         description='GroupData payload too short (minimum 3 bytes required)',
@@ -57,7 +54,7 @@ class GroupDataPayloadDecoder:
 
             # Channel hash (1 byte) - first byte of SHA256 of channel's shared key
             channel_hash = byte_to_hex(payload[offset])
-            if isinstance(options, dict) and options.get('include_segments'):
+            if include_segments:
                 segments.append(PayloadSegment(
                     name='Channel Hash',
                     description='First byte of SHA256 of channel\'s shared key',
@@ -69,7 +66,7 @@ class GroupDataPayloadDecoder:
 
             # MAC (2 bytes) - message authentication code
             cipher_mac = bytes_to_hex(payload[offset:offset + 2])
-            if isinstance(options, dict) and options.get('include_segments'):
+            if include_segments:
                 segments.append(PayloadSegment(
                     name='Cipher MAC',
                     description='MAC for encrypted data',
@@ -81,7 +78,7 @@ class GroupDataPayloadDecoder:
 
             # Ciphertext (remaining bytes) - encrypted datagram data
             ciphertext = bytes_to_hex(payload[offset:])
-            if isinstance(options, dict) and options.get('include_segments') and len(payload) > offset:
+            if include_segments and len(payload) > offset:
                 segments.append(PayloadSegment(
                     name='Ciphertext',
                     description='Encrypted datagram content (timestamp + flags + data blob)',
@@ -101,9 +98,10 @@ class GroupDataPayloadDecoder:
             )
 
             # Attempt decryption if key store is provided
-            if options.key_store and options.key_store.has_channel_key(channel_hash):
+            if can_decrypt(decryption_options) and decryption_options.key_store.has_channel_key(channel_hash):
                 # Try all possible keys for this hash (handles collisions)
-                channel_keys = options.key_store.get_channel_keys(channel_hash)
+                channel_keys = decryption_options.key_store.get_channel_keys(channel_hash)
+                last_decrypt_error: Optional[str] = None
 
                 for channel_key in channel_keys:
                     decryption_result = ChannelCrypto.decrypt_group_data_payload(
@@ -115,8 +113,13 @@ class GroupDataPayloadDecoder:
                     if decryption_result.success and decryption_result.data:
                         group_data.decrypted = decryption_result.data
                         break  # Stop trying keys once we find one that works
+                    if decryption_result.error:
+                        last_decrypt_error = decryption_result.error
 
-            if isinstance(options, dict) and options.get('include_segments'):
+                if not group_data.decrypted and last_decrypt_error:
+                    group_data.decryption_error = last_decrypt_error
+
+            if include_segments:
                 group_data.segments = segments
 
             return group_data

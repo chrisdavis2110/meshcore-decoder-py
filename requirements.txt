@@ -12,9 +12,6 @@ cryptography>=41.0.0  # Includes Ed25519 support
 # Ed25519 to X25519 key conversion (for key exchange)
 PyNaCl>=1.5.0  # Python binding for Libsodium - provides proper Ed25519/X25519 conversion
 
-# CLI support (optional)
-click>=8.1.0  # For CLI improvements
-
 # Development (optional)
 # pytest>=7.0.0
 # pytest-cov>=4.0.0

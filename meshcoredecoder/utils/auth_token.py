@@ -6,10 +6,48 @@ Authentication token utilities (JWT-style)
 """
 
 import base64
+import hashlib
 import json
+import time
 from typing import Dict, Optional, Any
-from datetime import datetime
 from .hex import bytes_to_hex, hex_to_bytes
+
+# Ed25519 group order
+_L = 2**252 + 27742317777372353535851937790883648493
+
+
+def sign_with_expanded_key(message: bytes, private_key: bytes, public_key: bytes) -> bytes:
+    """
+    Ed25519 signature using a MeshCore / orlp-ed25519 64-byte private key
+    (clamped scalar || nonce prefix), matching orlp's ed25519_sign().
+    """
+    from nacl.bindings import crypto_scalarmult_ed25519_base_noclamp
+
+    if len(private_key) != 64:
+        raise ValueError(f'Invalid private key length: expected 64 bytes, got {len(private_key)}')
+    if len(public_key) != 32:
+        raise ValueError(f'Invalid public key length: expected 32 bytes, got {len(public_key)}')
+
+    scalar, prefix = private_key[:32], private_key[32:]
+    r = int.from_bytes(hashlib.sha512(prefix + message).digest(), 'little') % _L
+    R = crypto_scalarmult_ed25519_base_noclamp(r.to_bytes(32, 'little'))
+    k = int.from_bytes(hashlib.sha512(R + public_key + message).digest(), 'little') % _L
+    s = (r + k * int.from_bytes(scalar, 'little')) % _L
+    return R + s.to_bytes(32, 'little')
+
+
+def verify_signature(signature: bytes, message: bytes, public_key: bytes) -> bool:
+    """Standard Ed25519 verification (works for signatures from any Ed25519 signer)."""
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric import ed25519
+
+    if len(signature) != 64 or len(public_key) != 32:
+        return False
+    try:
+        ed25519.Ed25519PublicKey.from_public_bytes(public_key).verify(signature, message)
+        return True
+    except (InvalidSignature, ValueError):
+        return False
 
 
 class AuthTokenPayload:
@@ -97,38 +135,24 @@ async def create_auth_token(
         'typ': 'JWT'
     }
 
-    # Ensure publicKey is in the payload (normalize to uppercase)
-    if 'publicKey' not in payload_dict:
-        payload_dict['publicKey'] = public_key_hex.upper()
-    else:
-        payload_dict['publicKey'] = payload_dict['publicKey'].upper()
+    # Work on a copy; ensure publicKey is present (normalized to uppercase)
+    payload_dict = dict(payload_dict)
+    payload_dict['publicKey'] = (payload_dict.get('publicKey') or public_key_hex).upper()
 
     # Ensure iat is set
-    if 'iat' not in payload_dict:
-        payload_dict['iat'] = int(datetime.now().timestamp())
+    if not payload_dict.get('iat'):
+        payload_dict['iat'] = int(time.time())
 
-    # Encode header and payload
-    header_json = json.dumps(header, separators=(',', ':'))
-    payload_json = json.dumps(payload_dict, separators=(',', ':'))
+    # Encode header and payload (compact JSON, same as the upstream TypeScript decoder)
+    header_encoded = base64url_encode(json.dumps(header, separators=(',', ':')).encode('utf-8'))
+    payload_encoded = base64url_encode(json.dumps(payload_dict, separators=(',', ':')).encode('utf-8'))
 
-    header_bytes = header_json.encode('utf-8')
-    payload_bytes = payload_json.encode('utf-8')
-
-    header_encoded = base64url_encode(header_bytes)
-    payload_encoded = base64url_encode(payload_bytes)
-
-    # Create signing input: header.payload
-    signing_input = f"{header_encoded}.{payload_encoded}"
-    signing_input_bytes = signing_input.encode('utf-8')
-    signing_input_hex = bytes_to_hex(signing_input_bytes)
-
-    # Note: Signing with Ed25519 would go here
-    # For now, we'll return a placeholder signature
-    # signature_hex = await sign(signing_input_hex, private_key_hex, payload_dict['publicKey'])
-    signature_hex = "PLACEHOLDER_SIGNATURE_" + signing_input_hex[:16]
-
-    # Return token in JWT format: header.payload.signature
-    return f"{header_encoded}.{payload_encoded}.{signature_hex}"
+    # Sign "header.payload"; the signature is uppercase hex (not base64url), as in MeshCore tools
+    signing_input = f"{header_encoded}.{payload_encoded}".encode('utf-8')
+    signature = sign_with_expanded_key(
+        signing_input, hex_to_bytes(private_key_hex), hex_to_bytes(payload_dict['publicKey'])
+    )
+    return f"{header_encoded}.{payload_encoded}.{bytes_to_hex(signature)}"
 
 
 async def verify_auth_token(
@@ -176,19 +200,23 @@ async def verify_auth_token(
             return None
 
         # Check expiration if present
-        if payload.get('exp'):
-            now = int(datetime.now().timestamp())
-            if now > payload['exp']:
-                return None  # Token expired
+        if payload.get('exp') and int(time.time()) > payload['exp']:
+            return None  # Token expired
 
-        # Note: Verify signature would go here
-        # For now, we'll just return the payload without verification
-        # verify_result = await verify(signature_hex, signing_input, payload['publicKey'])
-        # if not verify_result:
-        #     return None
+        # Verify the Ed25519 signature over "header.payload"
+        signing_input = f"{header_encoded}.{payload_encoded}".encode('utf-8')
+        if not verify_signature(hex_to_bytes(signature_hex), signing_input, hex_to_bytes(payload['publicKey'])):
+            return None
 
-        return AuthTokenPayload(**payload)
-    except Exception as error:
+        claims = dict(payload)
+        return AuthTokenPayload(
+            public_key=claims.pop('publicKey'),
+            iat=claims.pop('iat'),
+            exp=claims.pop('exp', None),
+            aud=claims.pop('aud', None),
+            **claims
+        )
+    except Exception:
         return None
 
 
