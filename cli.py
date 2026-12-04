@@ -966,6 +966,14 @@ def main():
     validate_parser = subparsers.add_parser('validate', help='Validate packet format')
     validate_parser.add_argument('hex', help='Hex string to validate')
 
+    # Key commands
+    derive_parser = subparsers.add_parser('derive-key', help='Derive public key from a 64-byte MeshCore private key')
+    derive_parser.add_argument('private_key', help='Private key (128 hex chars)')
+
+    validate_key_parser = subparsers.add_parser('validate-key', help='Check that a public key matches a private key')
+    validate_key_parser.add_argument('private_key', help='Private key (128 hex chars)')
+    validate_key_parser.add_argument('public_key', help='Public key (64 hex chars)')
+
     args = parser.parse_args()
 
     if not args.command:
@@ -976,6 +984,30 @@ def main():
         decode_command(args)
     elif args.command == 'validate':
         validate_command(args)
+    elif args.command == 'derive-key':
+        derive_key_command(args)
+    elif args.command == 'validate-key':
+        validate_key_command(args)
+
+
+def derive_key_command(args):
+    """Handle derive-key command"""
+    from meshcoredecoder.crypto import derive_public_key
+    try:
+        print(derive_public_key(args.private_key))
+    except ValueError as error:
+        print(f'❌ {error}')
+        sys.exit(1)
+
+
+def validate_key_command(args):
+    """Handle validate-key command"""
+    from meshcoredecoder.crypto import validate_key_pair
+    if validate_key_pair(args.private_key, args.public_key):
+        print('✅ Key pair valid')
+    else:
+        print('❌ Public key does not match private key')
+        sys.exit(1)
 
 
 def decode_command(args):
