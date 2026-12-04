@@ -10,6 +10,8 @@ from ...types.payloads import ResponsePayload, NeighborEntry
 from ...types.packet import PayloadSegment
 from ...types.enums import PayloadType, PayloadVersion
 from ...types.crypto import DecryptionOptions
+from ._options import split_options, can_decrypt
+from ._peer_secrets import candidate_shared_secrets
 from ...utils.hex import byte_to_hex, bytes_to_hex, hex_to_bytes
 from ...crypto.channel_crypto import ChannelCrypto
 
@@ -142,25 +144,8 @@ class ResponsePayloadDecoder:
         options: Optional[DecryptionOptions] = None
     ) -> Optional[ResponsePayload]:
         """Decode a Response payload with optional decryption"""
-        if options is None:
-            options = DecryptionOptions()
-
-        # Extract segment info from options dict if it was passed that way
-        include_segments = getattr(options, 'include_segments', False)
-        segment_offset = getattr(options, 'segment_offset', 0)
-
-        # Handle DecryptionOptions object
-        decryption_options = None
-        if isinstance(options, DecryptionOptions):
-            decryption_options = options
-            options = {'include_segments': False}
-        elif isinstance(options, dict) and 'key_store' in options:
-            # Convert dict to DecryptionOptions if it has key_store
-            decryption_options = DecryptionOptions(
-                key_store=options.get('key_store'),
-                attempt_decryption=options.get('attempt_decryption', True),
-                include_raw_ciphertext=options.get('include_raw_ciphertext', True)
-            )
+        decryption_options, include_segments, segment_offset = split_options(options)
+        options = {'include_segments': include_segments, 'segment_offset': segment_offset}
 
         try:
             # docs/payloads.md: Response = dest_hash(1) + source_hash(1) + cipher MAC(2) + ciphertext.
@@ -251,341 +236,48 @@ class ResponsePayloadDecoder:
             tag: Optional[int] = None
             neighbors: List[NeighborEntry] = []
 
-            # Check if we should attempt decryption
-            # Use decryption_options if available, otherwise check if options is a DecryptionOptions object
-            effective_options = decryption_options if decryption_options else (options if isinstance(options, DecryptionOptions) else None)
-
-            if not effective_options:
+            # Decrypt with candidate shared secrets (both directions; see _peer_secrets)
+            last_error: Optional[str] = None
+            if not decryption_options:
                 decrypted_data = {'error': 'No decryption options provided. Use --node-key PUBKEY:PRIVKEY to provide decryption keys.'}
-            elif not effective_options.attempt_decryption:
+            elif not decryption_options.attempt_decryption:
                 decrypted_data = {'error': 'Decryption disabled in options'}
-            elif not effective_options.key_store:
+            elif not decryption_options.key_store:
                 decrypted_data = {'error': 'No key store provided. Use --node-key PUBKEY:PRIVKEY to provide decryption keys.'}
             elif len(ciphertext_bytes) == 0:
                 decrypted_data = {'error': 'No ciphertext to decrypt'}
-            elif effective_options.attempt_decryption and effective_options.key_store and len(ciphertext_bytes) > 0:
-                # Try to find a node key that matches the source hash
-                # For Response payloads: source_hash is the node that sent the response (the responder)
-                # The response is encrypted with the responder's private key, so we need the private key
-                # of the node whose public key's first byte matches source_hash
-                decryption_success = False
-                matching_keys_tried = []
-                decryption_errors = []
+            else:
+                for shared_secret in candidate_shared_secrets(
+                    decryption_options.key_store, destination_hash, source_hash
+                ):
+                    decryption_result = ChannelCrypto.decrypt_response_payload(ciphertext, cipher_mac, shared_secret)
+                    if not (decryption_result.success and decryption_result.data):
+                        last_error = decryption_result.error or last_error
+                        continue
 
-                # For Response decryption using Ed25519 key exchange:
-                # According to MeshCore: Response is encrypted by sender using:
-                #   shared_secret = ed25519_key_exchange(sender_privkey, receiver_pubkey)
-                # So to decrypt, we (receiver) need:
-                #   shared_secret = ed25519_key_exchange(our_privkey, sender_pubkey)
-                #
-                # BUT: The sender encrypts with: sender_privkey + receiver_pubkey
-                # So we decrypt with: our_privkey + sender_pubkey (which should give same shared secret)
-                #
-                # The key store format is: SENDER_PUBKEY:OUR_PRIVKEY
-                # We need to find the sender's public key (matches source_hash) and use our private key with it
+                    tag = decryption_result.data['tag']
+                    content_bytes = decryption_result.data['content']
+                    decrypted_bytes = tag.to_bytes(4, 'little') + content_bytes
+                    parsed_content = ResponsePayloadDecoder._parse_response_content(tag, content_bytes)
+                    # Neighbour table (GetNeighbours responses)
+                    neighbors, total_count = ResponsePayloadDecoder._parse_neighbors(decrypted_bytes, 0)
+                    decrypted_data = {
+                        'tag': tag,
+                        'raw': bytes_to_hex(decrypted_bytes),
+                        'content': parsed_content,
+                    }
+                    if len(neighbors) > 0:
+                        decrypted_data['neighborCount'] = len(neighbors)
+                    if total_count is not None:
+                        decrypted_data['totalNeighborCount'] = total_count
+                    break
 
-                # Find all keys and try different combinations
-                sender_pubkey = None
-                our_privkey = None
-                our_pubkey = None  # Our public key (might match destination_hash)
-
-                # First, find the sender's public key (matches source_hash) and our private key
-                for stored_pubkey, stored_privkey in effective_options.key_store.node_keys.items():
-                    pubkey_bytes = bytes.fromhex(stored_pubkey)
-                    if len(pubkey_bytes) > 0:
-                        pubkey_first_byte = byte_to_hex(pubkey_bytes[0])
-
-                        # Check if this public key matches the sender (source_hash)
-                        if pubkey_first_byte == source_hash:
-                            sender_pubkey = stored_pubkey
-                            our_privkey = stored_privkey
-                        # Also check if this is our public key (matches destination_hash)
-                        elif pubkey_first_byte == destination_hash:
-                            our_pubkey = stored_pubkey
-                            # Use this private key as our private key if we don't have one yet
-                            if not our_privkey:
-                                our_privkey = stored_privkey
-
-                # According to MeshCore: Response encryption uses:
-                #   shared_secret = ed25519_key_exchange(sender_privkey, receiver_pubkey)
-                # So to decrypt, we need: our_privkey + sender_pubkey
-                # BUT: The sender might have used receiver_pubkey (our public key, matching destination_hash)
-                # So we should try BOTH:
-                #   1. our_privkey + sender_pubkey (standard key exchange)
-                #   2. our_privkey + our_pubkey (if sender used our public key - but this won't work for key exchange)
-
-                # Actually, wait - for key exchange to work, we need:
-                #   sender: ed25519_key_exchange(sender_privkey, receiver_pubkey)
-                #   receiver: ed25519_key_exchange(receiver_privkey, sender_pubkey)
-                # These should produce the same shared secret
-
-                # So we need: our_privkey + sender_pubkey
-                # But maybe the issue is we're providing the wrong "our_privkey"?
-                # Or maybe MeshCore's ed25519_key_exchange does something different?
-
-                # Try key exchange with sender's public key + our private key
-                if sender_pubkey and our_privkey:
-                    matching_keys_tried.append({
-                        'pubkey_first_byte': byte_to_hex(bytes.fromhex(sender_pubkey)[0]),
-                        'matched_hash': 'source',
-                        'pubkey': sender_pubkey[:16] + '...' if len(sender_pubkey) > 16 else sender_pubkey,
-                        'note': 'Using sender public key + our private key for key exchange'
-                    })
-
-                    decryption_result = ChannelCrypto.decrypt_node_message(
-                        ciphertext,
-                        cipher_mac,
-                        our_privkey,  # Our private key (receiver)
-                        node_public_key=our_pubkey,  # Our public key (for reference, not used in key exchange)
-                        other_public_key=sender_pubkey  # Sender's public key (for key exchange)
-                    )
-
-                    if decryption_result.success and decryption_result.data:
-                        decrypted_bytes = decryption_result.data
-                        decryption_success = True
-                        # Parse decrypted content immediately
-                        # Format: tag (4 bytes, little-endian) + content
-                        if len(decrypted_bytes) >= 4:
-                            # Parse tag
-                            tag = (
-                                decrypted_bytes[0] |
-                                (decrypted_bytes[1] << 8) |
-                                (decrypted_bytes[2] << 16) |
-                                (decrypted_bytes[3] << 24)
-                            )
-
-                            # Extract content (bytes 4+)
-                            content_bytes = decrypted_bytes[4:] if len(decrypted_bytes) > 4 else b''
-
-                            # Parse response content to determine type
-                            parsed_content = ResponsePayloadDecoder._parse_response_content(tag, content_bytes)
-
-                            # Try to parse neighbor table (for GetNeighbours responses)
-                            neighbors, total_count = ResponsePayloadDecoder._parse_neighbors(decrypted_bytes, 0)
-
-                            # Build decrypted_data with parsed content
-                            decrypted_data = {
-                                'tag': tag,
-                                'raw': bytes_to_hex(decrypted_bytes),
-                                'content': parsed_content
-                            }
-                            if len(neighbors) > 0:
-                                decrypted_data['neighborCount'] = len(neighbors)
-                            if total_count is not None:
-                                decrypted_data['totalNeighborCount'] = total_count
-                        else:
-                            # Decryption succeeded but data is too short
-                            decrypted_data = {
-                                'raw': bytes_to_hex(decrypted_bytes),
-                                'error': 'Decrypted data too short (less than 4 bytes)'
-                            }
-                    else:
-                        if decryption_result.error:
-                            decryption_errors.append(f"Key exchange (our_priv + sender_pub): {decryption_result.error}")
-
-                # Try all keys as fallback - maybe the key mapping is different
-                if not decryption_success:
-                    for stored_pubkey, stored_privkey in effective_options.key_store.node_keys.items():
-                        # Skip if we already tried this combination
-                        if sender_pubkey and stored_pubkey == sender_pubkey:
-                            continue
-
-                        pubkey_bytes = bytes.fromhex(stored_pubkey)
-                        if len(pubkey_bytes) > 0:
-                            pubkey_first_byte = byte_to_hex(pubkey_bytes[0])
-
-                            matching_keys_tried.append({
-                                'pubkey_first_byte': pubkey_first_byte,
-                                'matched_hash': 'trying_all_keys',
-                                'pubkey': stored_pubkey[:16] + '...' if len(stored_pubkey) > 16 else stored_pubkey,
-                                'note': f'Trying key exchange with {stored_pubkey[:8]}... as other party'
-                            })
-
-                            # Try: stored_privkey (as our key) + stored_pubkey (as sender's key)
-                            # Or: our_privkey + stored_pubkey
-                            decryption_result = ChannelCrypto.decrypt_node_message(
-                                ciphertext,
-                                cipher_mac,
-                                our_privkey if our_privkey else stored_privkey,  # Use our private key if we have it
-                                node_public_key=None,
-                                other_public_key=stored_pubkey  # Try this public key
-                            )
-
-                            if decryption_result.success and decryption_result.data:
-                                decrypted_bytes = decryption_result.data
-                                decryption_success = True
-                                # Parse the decrypted content
-                                if len(decrypted_bytes) >= 4:
-                                    tag = (
-                                        decrypted_bytes[0] |
-                                        (decrypted_bytes[1] << 8) |
-                                        (decrypted_bytes[2] << 16) |
-                                        (decrypted_bytes[3] << 24)
-                                    )
-                                    content_bytes = decrypted_bytes[4:] if len(decrypted_bytes) > 4 else b''
-                                    parsed_content = ResponsePayloadDecoder._parse_response_content(tag, content_bytes)
-                                    neighbors, total_count = ResponsePayloadDecoder._parse_neighbors(decrypted_bytes, 0)
-
-                                    decrypted_data = {
-                                        'tag': tag,
-                                        'raw': bytes_to_hex(decrypted_bytes),
-                                        'content': parsed_content
-                                    }
-                                    if len(neighbors) > 0:
-                                        decrypted_data['neighborCount'] = len(neighbors)
-                                    if total_count is not None:
-                                        decrypted_data['totalNeighborCount'] = total_count
-                                break
-                            else:
-                                if decryption_result.error and "succeeded but MAC" not in decryption_result.error:
-                                    # Only log if it's not a MAC failure (MAC failure means key exchange worked)
-                                    pass
-
-                # Fallback: try old method if key exchange didn't work
-                if not decryption_success:
-                    for node_pubkey, node_privkey in effective_options.key_store.node_keys.items():
-                        pubkey_bytes = bytes.fromhex(node_pubkey)
-                        if len(pubkey_bytes) > 0:
-                            pubkey_first_byte = byte_to_hex(pubkey_bytes[0])
-                            should_try = (pubkey_first_byte == source_hash or
-                                         pubkey_first_byte == destination_hash or
-                                         len(effective_options.key_store.node_keys) == 1)
-
-                            if should_try and not any(m['pubkey'] == node_pubkey[:16] + '...' for m in matching_keys_tried):
-                                # Try old fallback methods
-                                decryption_result = ChannelCrypto.decrypt_node_message(
-                                    ciphertext,
-                                    cipher_mac,
-                                    node_privkey,
-                                    node_public_key=node_pubkey,
-                                    other_public_key=None  # No key exchange, use fallback methods
-                                )
-
-                                if decryption_result.success and decryption_result.data:
-                                    decrypted_bytes = decryption_result.data
-                                    decryption_success = True
-                                    break
-
-                                if decryption_result.error:
-                                    decryption_errors.append(f"Key matching {pubkey_first_byte}: {decryption_result.error}")
-
-                            if decryption_result.success and decryption_result.data:
-                                decrypted_bytes = decryption_result.data
-                                decryption_success = True
-
-                                # Parse decrypted content
-                                # Format: tag (4 bytes, little-endian) + content
-                                if len(decrypted_bytes) >= 4:
-                                    # Parse tag
-                                    tag = (
-                                        decrypted_bytes[0] |
-                                        (decrypted_bytes[1] << 8) |
-                                        (decrypted_bytes[2] << 16) |
-                                        (decrypted_bytes[3] << 24)
-                                    )
-
-                                    # Extract content (bytes 4+)
-                                    content_bytes = decrypted_bytes[4:] if len(decrypted_bytes) > 4 else b''
-
-                                    # Parse response content to determine type
-                                    parsed_content = ResponsePayloadDecoder._parse_response_content(tag, content_bytes)
-
-                                    # Try to parse neighbor table
-                                    neighbors, total_count = ResponsePayloadDecoder._parse_neighbors(decrypted_bytes, 0)
-
-                                    decrypted_data = {
-                                        'tag': tag,
-                                        'raw': bytes_to_hex(decrypted_bytes),
-                                        'content': parsed_content
-                                    }
-                                    if len(neighbors) > 0:
-                                        decrypted_data['neighborCount'] = len(neighbors)
-                                    if total_count is not None:
-                                        decrypted_data['totalNeighborCount'] = total_count
-
-                                break
-                            else:
-                                # Key matched hash but decryption failed
-                                if decryption_result.error:
-                                    decryption_errors.append(f"Key matching {pubkey_first_byte} ({'source' if pubkey_first_byte == source_hash else 'destination'} hash): {decryption_result.error}")
-
-                # If hash-based matching failed, try all keys as fallback
-                # (in case of hash collisions or key format issues)
-                if not decryption_success and len(matching_keys_tried) > 0:
-                    # We already tried matching keys, now try all remaining keys
-                    for node_pubkey, node_privkey in effective_options.key_store.node_keys.items():
-                        pubkey_bytes = bytes.fromhex(node_pubkey)
-                        if len(pubkey_bytes) > 0:
-                            pubkey_first_byte = byte_to_hex(pubkey_bytes[0])
-                            # Skip keys we already tried
-                            if pubkey_first_byte != source_hash and pubkey_first_byte != destination_hash:
-                                decryption_result = ChannelCrypto.decrypt_node_message(
-                                    ciphertext,
-                                    cipher_mac,
-                                    node_privkey
-                                )
-
-                                if decryption_result.success and decryption_result.data:
-                                    decrypted_bytes = decryption_result.data
-                                    decryption_success = True
-
-                                    # Parse decrypted content
-                                    if len(decrypted_bytes) >= 4:
-                                        tag = (
-                                            decrypted_bytes[0] |
-                                            (decrypted_bytes[1] << 8) |
-                                            (decrypted_bytes[2] << 16) |
-                                            (decrypted_bytes[3] << 24)
-                                        )
-
-                                        # Extract content (bytes 4+)
-                                        content_bytes = decrypted_bytes[4:] if len(decrypted_bytes) > 4 else b''
-
-                                        # Parse response content to determine type
-                                        parsed_content = ResponsePayloadDecoder._parse_response_content(tag, content_bytes)
-
-                                        # Try to parse neighbor table
-                                        neighbors, total_count = ResponsePayloadDecoder._parse_neighbors(decrypted_bytes, 0)
-
-                                        decrypted_data = {
-                                            'tag': tag,
-                                            'raw': bytes_to_hex(decrypted_bytes),
-                                            'content': parsed_content,
-                                            'note': f'Decrypted with key hash {pubkey_first_byte} (did not match source/dest hash)'
-                                        }
-                                        if len(neighbors) > 0:
-                                            decrypted_data['neighborCount'] = len(neighbors)
-                                        if total_count is not None:
-                                            decrypted_data['totalNeighborCount'] = total_count
-
-                                    break
-
-                if not decryption_success:
-                    # Build detailed error message
-                    error_msg = 'Decryption failed'
-                    if len(matching_keys_tried) == 0:
-                        error_msg += f': No node key found matching source hash ({source_hash}) or destination hash ({destination_hash})'
-                        error_msg += f'. Available keys: {len(effective_options.key_store.node_keys)} key(s) provided'
-                        if len(effective_options.key_store.node_keys) > 0:
-                            available_hashes = []
-                            for pk in effective_options.key_store.node_keys.keys():
-                                try:
-                                    pk_bytes = bytes.fromhex(pk)
-                                    if len(pk_bytes) > 0:
-                                        available_hashes.append(byte_to_hex(pk_bytes[0]))
-                                except:
-                                    pass
-                            if available_hashes:
-                                error_msg += f'. Available key hashes: {", ".join(set(available_hashes))}'
-                    else:
-                        error_msg += f': {len(matching_keys_tried)} matching key(s) tried but decryption failed'
-                        if decryption_errors:
-                            error_msg += f'. Errors: {"; ".join(decryption_errors)}'
-                        error_msg += '. Tried all key derivation methods (byte ranges, hashes, public key, combined methods). '
-                        error_msg += 'Possible causes: 1) MeshCore uses a different key derivation method than implemented, 2) Encryption key is stored separately (not derived from Ed25519 keys), 3) Key format mismatch. '
-                        error_msg += 'Please check MeshCore source code (Mesh.cpp) for the exact encryption key derivation algorithm used for Response payloads.'
-
-                    decrypted_data = {'error': error_msg}
+                if decrypted_data is None:
+                    last_error = last_error or 'No key matches this source/destination hash pair'
+                    decrypted_data = {
+                        'error': f'Decryption failed: {last_error}. Provide --node-key with --peer-key, '
+                                 'or --shared-secret, for the two nodes in this exchange.'
+                    }
 
             # Ensure decrypted_data is always set (fallback)
             if decrypted_data is None:
@@ -610,119 +302,8 @@ class ResponsePayloadDecoder:
                 neighbors=neighbors
             )
 
-            # Attempt decryption if key store is provided (second path - try if first path failed or didn't run)
-            # Check if first path succeeded by looking for valid content (not error and not unknown type)
-            first_path_succeeded = (
-                result.decrypted and
-                'content' in result.decrypted and
-                result.decrypted.get('content', {}).get('type') != 'unknown' and
-                'error' not in result.decrypted
-            )
-
-            if not first_path_succeeded and decryption_options and decryption_options.key_store and decryption_options.attempt_decryption:
-                key_store = decryption_options.key_store
-
-                # Try to decrypt using shared secrets or calculate from node keys
-                shared_secrets = key_store.shared_secrets if hasattr(key_store, 'shared_secrets') else {}
-                node_keys = key_store.node_keys if hasattr(key_store, 'node_keys') else {}
-
-                # Try all shared secrets first (most efficient)
-                for peer_pub_key, shared_secret_hex in shared_secrets.items():
-                    shared_secret = hex_to_bytes(shared_secret_hex)
-                    decryption_result = ChannelCrypto.decrypt_response_payload(
-                        ciphertext,
-                        cipher_mac,
-                        shared_secret
-                    )
-
-                    if decryption_result.success and decryption_result.data:
-                        # Parse response content based on the guide
-                        parsed_content = ResponsePayloadDecoder._parse_response_content(
-                            decryption_result.data['tag'],
-                            decryption_result.data['content']
-                        )
-                        result.decrypted = {
-                            'tag': decryption_result.data['tag'],
-                            'content': parsed_content
-                        }
-                        result.tag = decryption_result.data['tag']
-                        break  # Stop trying once we find a working key
-
-                # If shared secrets didn't work, try calculating from node keys
-                if (not result.decrypted or
-                    (result.decrypted.get('content', {}).get('type') == 'unknown') or
-                    'error' in result.decrypted) and node_keys:
-                    destination_hash_byte = hex_to_bytes(destination_hash)[0]
-
-                    # Find our node key that matches destination hash
-                    my_node_key = None
-                    for my_pub_key_hex, my_priv_key_hex in node_keys.items():
-                        my_pub_key_bytes = hex_to_bytes(my_pub_key_hex)
-                        if len(my_pub_key_bytes) >= 1 and my_pub_key_bytes[0] == destination_hash_byte:
-                            my_node_key = (my_pub_key_hex, my_priv_key_hex)
-                            break
-
-                    # If we found our node key, try to find peer public keys that match source hash
-                    if my_node_key and hasattr(key_store, 'get_peers_by_hash'):
-                        my_pub_key_hex, my_priv_key_hex = my_node_key
-                        peer_pub_keys = key_store.get_peers_by_hash(source_hash)
-
-                        for peer_pub_key_hex in peer_pub_keys:
-                            # Calculate shared secret using ECDH
-                            shared_secret = ChannelCrypto.calculate_shared_secret(
-                                peer_pub_key_hex,
-                                my_priv_key_hex
-                            )
-
-                            if shared_secret:
-                                # Try to decrypt with this shared secret
-                                decryption_result = ChannelCrypto.decrypt_response_payload(
-                                    ciphertext,
-                                    cipher_mac,
-                                    shared_secret
-                                )
-
-                                if decryption_result.success and decryption_result.data:
-                                    # Parse response content
-                                    parsed_content = ResponsePayloadDecoder._parse_response_content(
-                                        decryption_result.data['tag'],
-                                        decryption_result.data['content']
-                                    )
-                                    result.decrypted = {
-                                        'tag': decryption_result.data['tag'],
-                                        'content': parsed_content
-                                    }
-                                    break
-
-                        # If no peer keys matched by hash, try all peer keys anyway
-                        if ((not result.decrypted or
-                             (result.decrypted.get('content', {}).get('type') == 'unknown') or
-                             'error' in result.decrypted) and
-                            hasattr(key_store, 'peer_public_keys') and key_store.peer_public_keys):
-                            for peer_pub_key_hex in key_store.peer_public_keys:
-                                shared_secret = ChannelCrypto.calculate_shared_secret(
-                                    peer_pub_key_hex,
-                                    my_priv_key_hex
-                                )
-                                if shared_secret:
-                                    decryption_result = ChannelCrypto.decrypt_response_payload(
-                                        ciphertext,
-                                        cipher_mac,
-                                        shared_secret
-                                    )
-                                    if decryption_result.success and decryption_result.data:
-                                        parsed_content = ResponsePayloadDecoder._parse_response_content(
-                                            decryption_result.data['tag'],
-                                            decryption_result.data['content']
-                                        )
-                                        result.decrypted = {
-                                            'tag': decryption_result.data['tag'],
-                                            'content': parsed_content
-                                        }
-                                        result.tag = decryption_result.data['tag']
-                                        break
-                                if result.decrypted and result.decrypted.get('content', {}).get('type') != 'unknown':
-                                    break
+            if last_error and 'error' in decrypted_data:
+                result.decryption_error = last_error
 
             if options.get('include_segments'):
                 result.segments = segments

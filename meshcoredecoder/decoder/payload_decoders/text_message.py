@@ -10,6 +10,8 @@ from ...types.payloads import TextMessagePayload
 from ...types.packet import PayloadSegment
 from ...types.enums import PayloadType, PayloadVersion
 from ...types.crypto import DecryptionOptions
+from ._options import split_options, can_decrypt
+from ._peer_secrets import candidate_shared_secrets
 from ...utils.hex import byte_to_hex, bytes_to_hex, hex_to_bytes
 from ...crypto.channel_crypto import ChannelCrypto
 
@@ -21,21 +23,8 @@ class TextMessagePayloadDecoder:
         options: Optional[DecryptionOptions] = None
     ) -> Optional[TextMessagePayload]:
         """Decode a TextMessage payload with optional decryption"""
-        if options is None:
-            options = {}
-
-        # Handle DecryptionOptions object
-        decryption_options = None
-        if isinstance(options, DecryptionOptions):
-            decryption_options = options
-            options = {'include_segments': False}
-        elif isinstance(options, dict) and 'key_store' in options:
-            # Convert dict to DecryptionOptions if it has key_store
-            decryption_options = DecryptionOptions(
-                key_store=options.get('key_store'),
-                attempt_decryption=options.get('attempt_decryption', True),
-                include_raw_ciphertext=options.get('include_raw_ciphertext', True)
-            )
+        decryption_options, include_segments, segment_offset = split_options(options)
+        options = {'include_segments': include_segments, 'segment_offset': segment_offset}
 
         try:
             # docs/payloads.md: TextMessage = dest_hash(1) + source_hash(1) + cipher MAC(2) + ciphertext.
@@ -135,81 +124,19 @@ class TextMessagePayloadDecoder:
                 decrypted=decrypted_data
             )
 
-            # Attempt decryption if key store is provided
-            if decryption_options and decryption_options.key_store and decryption_options.attempt_decryption:
-                key_store = decryption_options.key_store
-
-                # Try to decrypt using shared secrets or calculate from node keys
-                shared_secrets = key_store.shared_secrets if hasattr(key_store, 'shared_secrets') else {}
-                node_keys = key_store.node_keys if hasattr(key_store, 'node_keys') else {}
-
-                # Try all shared secrets first (most efficient)
-                for peer_pub_key, shared_secret_hex in shared_secrets.items():
-                    shared_secret = hex_to_bytes(shared_secret_hex)
-                    decryption_result = ChannelCrypto.decrypt_text_message_payload(
-                        ciphertext,
-                        cipher_mac,
-                        shared_secret
-                    )
-
+            # Attempt decryption if key store is provided (both directions; see _peer_secrets)
+            if can_decrypt(decryption_options):
+                last_error = None
+                for shared_secret in candidate_shared_secrets(
+                    decryption_options.key_store, destination_hash, source_hash
+                ):
+                    decryption_result = ChannelCrypto.decrypt_text_message_payload(ciphertext, cipher_mac, shared_secret)
                     if decryption_result.success and decryption_result.data:
                         result.decrypted = decryption_result.data
-                        break  # Stop trying once we find a working key
-
-                # If shared secrets didn't work, try calculating from node keys
-                if not result.decrypted and node_keys:
-                    destination_hash_byte = hex_to_bytes(destination_hash)[0]
-
-                    # Find our node key that matches destination hash
-                    my_node_key = None
-                    for my_pub_key_hex, my_priv_key_hex in node_keys.items():
-                        my_pub_key_bytes = hex_to_bytes(my_pub_key_hex)
-                        if len(my_pub_key_bytes) >= 1 and my_pub_key_bytes[0] == destination_hash_byte:
-                            my_node_key = (my_pub_key_hex, my_priv_key_hex)
-                            break
-
-                    # If we found our node key, try to find peer public keys that match source hash
-                    if my_node_key and hasattr(key_store, 'get_peers_by_hash'):
-                        my_pub_key_hex, my_priv_key_hex = my_node_key
-                        peer_pub_keys = key_store.get_peers_by_hash(source_hash)
-
-                        for peer_pub_key_hex in peer_pub_keys:
-                            # Calculate shared secret using ECDH
-                            shared_secret = ChannelCrypto.calculate_shared_secret(
-                                peer_pub_key_hex,
-                                my_priv_key_hex
-                            )
-
-                            if shared_secret:
-                                # Try to decrypt with this shared secret
-                                decryption_result = ChannelCrypto.decrypt_text_message_payload(
-                                    ciphertext,
-                                    cipher_mac,
-                                    shared_secret
-                                )
-
-                                if decryption_result.success and decryption_result.data:
-                                    result.decrypted = decryption_result.data
-                                    break
-
-                        # If no peer keys matched by hash, try all peer keys anyway
-                        if not result.decrypted and hasattr(key_store, 'peer_public_keys') and key_store.peer_public_keys:
-                            for peer_pub_key_hex in key_store.peer_public_keys:
-                                shared_secret = ChannelCrypto.calculate_shared_secret(
-                                    peer_pub_key_hex,
-                                    my_priv_key_hex
-                                )
-                                if shared_secret:
-                                    decryption_result = ChannelCrypto.decrypt_text_message_payload(
-                                        ciphertext,
-                                        cipher_mac,
-                                        shared_secret
-                                    )
-                                    if decryption_result.success and decryption_result.data:
-                                        result.decrypted = decryption_result.data
-                                        break
-                                if result.decrypted:
-                                    break
+                        break
+                    last_error = decryption_result.error or last_error
+                if not result.decrypted:
+                    result.decryption_error = last_error or 'No key matches this source/destination hash pair'
 
             if options.get('include_segments'):
                 result.segments = segments

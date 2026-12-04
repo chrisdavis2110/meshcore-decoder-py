@@ -2,9 +2,9 @@
 Example usage of MeshCore Decoder Python port
 """
 
-from src.decoder.packet_decoder import MeshCorePacketDecoder
-from src.crypto.key_manager import MeshCoreKeyStore
-from src.types.crypto import DecryptionOptions
+from meshcoredecoder.decoder.packet_decoder import MeshCorePacketDecoder
+from meshcoredecoder.crypto.key_manager import MeshCoreKeyStore
+from meshcoredecoder.types.crypto import DecryptionOptions
 
 # Example 1: Basic packet decoding
 print("=== Example 1: Basic Decoding ===")

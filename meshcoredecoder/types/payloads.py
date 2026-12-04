@@ -3,8 +3,24 @@ Payload type definitions.
 Reference: docs/payloads.md
 """
 
+from enum import Enum
 from typing import Dict, Optional, List, Any
 from .enums import PayloadType, PayloadVersion, DeviceRole, RequestType
+
+
+def json_safe(value: Any) -> Any:
+    """Make decoded values JSON-serializable: bytes -> uppercase hex, enums -> their value."""
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value).hex().upper()
+    if isinstance(value, Enum):
+        return value.value
+    if isinstance(value, dict):
+        return {k: json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [json_safe(v) for v in value]
+    if hasattr(value, 'to_dict'):
+        return value.to_dict()
+    return value
 
 
 class BasePayload:
@@ -20,6 +36,8 @@ class BasePayload:
         self.version = version
         self.is_valid = is_valid
         self.errors = errors or []
+        # Set by decoders of encrypted payloads when a key was available but decryption failed
+        self.decryption_error: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary for JSON serialization"""
@@ -30,6 +48,8 @@ class BasePayload:
         }
         if self.errors:
             result['errors'] = self.errors
+        if self.decryption_error:
+            result['decryptionError'] = self.decryption_error
         return result
 
 
@@ -170,6 +190,19 @@ class GroupTextPayload(BasePayload):
         self.decrypted = decrypted
         self.decryption_error = decryption_error
 
+    def to_dict(self) -> Dict[str, Any]:
+        """Convert to dictionary for JSON serialization"""
+        result = super().to_dict()
+        result.update({
+            'channelHash': self.channel_hash,
+            'cipherMac': self.cipher_mac,
+            'ciphertext': self.ciphertext,
+            'ciphertextLength': self.ciphertext_length,
+        })
+        if self.decrypted:
+            result['decrypted'] = json_safe(self.decrypted)
+        return result
+
 
 class GroupDataPayload(BasePayload):
     """Group datagram payload"""
@@ -190,6 +223,19 @@ class GroupDataPayload(BasePayload):
         self.ciphertext_length = ciphertext_length
         self.decrypted = decrypted
         self.decryption_error = decryption_error
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Convert to dictionary for JSON serialization"""
+        result = super().to_dict()
+        result.update({
+            'channelHash': self.channel_hash,
+            'cipherMac': self.cipher_mac,
+            'ciphertext': self.ciphertext,
+            'ciphertextLength': self.ciphertext_length,
+        })
+        if self.decrypted:
+            result['decrypted'] = json_safe(self.decrypted)
+        return result
 
 
 class RequestPayload(BasePayload):
@@ -231,7 +277,7 @@ class RequestPayload(BasePayload):
         if self.request_data:
             result['requestData'] = self.request_data
         if self.decrypted:
-            result['decrypted'] = self.decrypted
+            result['decrypted'] = json_safe(self.decrypted)
         return result
 
 
@@ -255,6 +301,20 @@ class TextMessagePayload(BasePayload):
         self.ciphertext_length = ciphertext_length
         self.decrypted = decrypted
 
+    def to_dict(self) -> Dict[str, Any]:
+        """Convert to dictionary for JSON serialization"""
+        result = super().to_dict()
+        result.update({
+            'destinationHash': self.destination_hash,
+            'sourceHash': self.source_hash,
+            'cipherMac': self.cipher_mac,
+            'ciphertext': self.ciphertext,
+            'ciphertextLength': self.ciphertext_length,
+        })
+        if self.decrypted:
+            result['decrypted'] = json_safe(self.decrypted)
+        return result
+
 
 class AnonRequestPayload(BasePayload):
     """Anonymous request payload"""
@@ -275,6 +335,20 @@ class AnonRequestPayload(BasePayload):
         self.ciphertext = ciphertext
         self.ciphertext_length = ciphertext_length
         self.decrypted = decrypted
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Convert to dictionary for JSON serialization"""
+        result = super().to_dict()
+        result.update({
+            'destinationHash': self.destination_hash,
+            'senderPublicKey': self.sender_public_key,
+            'cipherMac': self.cipher_mac,
+            'ciphertext': self.ciphertext,
+            'ciphertextLength': self.ciphertext_length,
+        })
+        if self.decrypted:
+            result['decrypted'] = json_safe(self.decrypted)
+        return result
 
 
 class AckPayload(BasePayload):
@@ -362,6 +436,26 @@ class PathPayload(BasePayload):
         self.cipher_mac = cipher_mac
         self.ciphertext = ciphertext
         self.decrypted = decrypted
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Convert to dictionary for JSON serialization"""
+        result = super().to_dict()
+        result.update({
+            'destinationHash': self.destination_hash,
+            'sourceHash': self.source_hash,
+            'cipherMac': self.cipher_mac,
+            'ciphertext': self.ciphertext,
+        })
+        if self.decrypted:
+            result.update({
+                'pathLength': self.path_length,
+                'pathHashes': self.path_hashes,
+                'extraType': self.extra_type,
+                'extraData': self.extra_data,
+            })
+        if self.decrypted:
+            result['decrypted'] = json_safe(self.decrypted)
+        return result
 
 
 class NeighborEntry:
@@ -455,7 +549,7 @@ class ResponsePayload(BasePayload):
             result['tag'] = self.tag
 
         if self.decrypted:
-            result['decrypted'] = self.decrypted
+            result['decrypted'] = json_safe(self.decrypted)
 
         if self.neighbors:
             result['neighbors'] = [neighbor.to_dict() for neighbor in self.neighbors]

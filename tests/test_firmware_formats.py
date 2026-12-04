@@ -284,3 +284,24 @@ def test_advert_feature_fields_are_raw():
     assert adv.app_data['name'] == 'Node'
     assert 'battery_voltage' not in adv.app_data
 
+
+# --- CONTROL (simple_repeater MyMesh::onControlDataRecv / sendNodeDiscoverReq) ------
+
+def test_discover_req_with_and_without_since():
+    tag = (0xA1B2C3D4).to_bytes(4, 'little')
+    for since, expect_since in ((b'', None), ((1700000000).to_bytes(4, 'little'), 1700000000)):
+        payload = bytes([0x80, 1 << 2]) + tag + since
+        c = D.decode(packet(PayloadType.Control.value, payload, ROUTE_DIRECT)).payload['decoded']
+        assert c.parsed['tag'] == 0xA1B2C3D4
+        assert c.parsed.get('since') == expect_since
+
+
+@pytest.mark.parametrize('key_len', [8, 32])
+def test_discover_resp_pubkey_length(key_len):
+    pubkey = os.urandom(32)
+    payload = bytes([0x90 | 2, 40]) + (0x01020304).to_bytes(4, 'little') + pubkey[:key_len]
+    c = D.decode(packet(PayloadType.Control.value, payload, ROUTE_DIRECT)).payload['decoded']
+    assert c.parsed['snr_db'] == 10.0
+    assert c.parsed['tag'] == 0x01020304
+    assert c.parsed['pubkey_len'] == key_len
+    assert c.parsed['pubkey'] == pubkey[:key_len].hex().upper()

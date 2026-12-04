@@ -43,7 +43,7 @@ setup(
     install_requires=[
         "pycryptodome>=3.19.0",
         "cryptography>=41.0.0",
-        "click>=8.1.0",
+        "PyNaCl>=1.5.0",
     ],
     entry_points={
         "console_scripts": [

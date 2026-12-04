@@ -30,8 +30,12 @@ def print_formatted_packet(packet, keys: Optional[List[str]] = None):
                 print(f'   {error}')
     else:
         print('✅ Valid Packet')
+    for warning in getattr(packet, 'warnings', None) or []:
+        print(f'⚠️  {warning}')
 
     print(f'{bold("Message Hash:")} {packet.message_hash}')
+    if getattr(packet, 'packet_hash', None):
+        print(f'{bold("Packet Hash:")} {packet.packet_hash} (firmware)')
     print(f'{bold("Route Type:")} {get_route_type_name(packet.route_type)}')
     if packet.transport_codes:
         tc1, tc2 = packet.transport_codes[0], packet.transport_codes[1]
@@ -50,9 +54,11 @@ def print_formatted_packet(packet, keys: Optional[List[str]] = None):
     print(f'{bold("Payload Type:")} {get_payload_type_name(packet.payload_type)}')
     print(f'{bold("Total Bytes:")} {packet.total_bytes}')
 
-    # Path comes from the decoder (which applies path-length fallback for repeater-style adverts)
+    # path_length is the hop count; each hop is path_hash_size bytes (1 when not set)
     if packet.path_length and packet.path_length > 0:
-        print(f'{bold("Path Length:")} {packet.path_length} byte(s)')
+        hash_size = getattr(packet, 'path_hash_size', None) or 1
+        size_note = f' × {hash_size}-byte hashes' if hash_size > 1 else ''
+        print(f'{bold("Path Length:")} {packet.path_length} hop(s){size_note}')
     if packet.path and len(packet.path) > 0:
         print(f'{bold("Path:")} {" → ".join(packet.path)}')
 
@@ -633,7 +639,7 @@ def show_payload_details(payload):
                 print(f'{bold("Extra Data:")} {path.extra_data[:64]}...')
         else:
             print('\n🔒 Encrypted (ECDH keys required)')
-            if hasattr(path, 'ciphertext'):
+            if getattr(path, 'ciphertext', None):
                 print(f'{bold("Ciphertext:")} {path.ciphertext[:64]}...')
             print(f'{bold("Note:")} To decrypt, provide --node-key and --peer-key (or --shared-secret)')
             if path.errors:
@@ -996,10 +1002,11 @@ def decode_command(args):
         if args.node_keys and len(args.node_keys) > 0:
             for key_pair in args.node_keys:
                 try:
-                    if ':' not in key_pair:
+                    separator = ':' if ':' in key_pair else ','
+                    if separator not in key_pair:
                         print(f'Warning: Invalid node key format: {key_pair}. Expected format: public_key:private_key', file=sys.stderr)
                         continue
-                    pub_key, priv_key = key_pair.split(':', 1)
+                    pub_key, priv_key = key_pair.split(separator, 1)
                     # Clean up hex strings
                     pub_key = pub_key.replace(' ', '').replace('0x', '').replace('0X', '')
                     priv_key = priv_key.replace(' ', '').replace('0x', '').replace('0X', '')
@@ -1074,7 +1081,7 @@ def decode_command(args):
                     structure = MeshCoreDecoder.analyze_structure(clean_hex, options)
                 # Use to_dict() for proper serialization
                 packet_dict = packet.to_dict() if hasattr(packet, 'to_dict') else packet.__dict__
-                structure_dict = structure.__dict__ if hasattr(structure, '__dict__') else {}
+                structure_dict = structure.to_dict()
                 print(json.dumps({'packet': packet_dict, 'structure': structure_dict}, indent=2, default=str))
             else:
                 # Use to_dict() for proper serialization

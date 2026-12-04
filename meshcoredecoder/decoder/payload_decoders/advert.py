@@ -5,7 +5,7 @@ MIT License
 Advert payload decoder with Ed25519 signature verification
 """
 
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Optional, Dict, Any, List
 from ...types.payloads import AdvertPayload
 from ...types.packet import PayloadSegment
@@ -67,7 +67,7 @@ class AdvertPayloadDecoder:
 
             timestamp = AdvertPayloadDecoder._read_uint32_le(payload, current_offset)
             if options.get('include_segments'):
-                timestamp_date = datetime.fromtimestamp(timestamp)
+                timestamp_date = datetime.fromtimestamp(timestamp, tz=timezone.utc)
                 segments.append(PayloadSegment(
                     name='Timestamp',
                     description=f'{timestamp} ({timestamp_date.strftime("%Y-%m-%dT%H:%M:%S")}Z)',
@@ -206,17 +206,7 @@ class AdvertPayloadDecoder:
     @staticmethod
     def _parse_device_role(flags: int) -> DeviceRole:
         """Parse device role from flags byte"""
-        role_value = flags & 0x0F
-        if role_value == 0x01:
-            return DeviceRole.ChatNode
-        elif role_value == 0x02:
-            return DeviceRole.Repeater
-        elif role_value == 0x03:
-            return DeviceRole.RoomServer
-        elif role_value == 0x04:
-            return DeviceRole.Sensor
-        else:
-            return DeviceRole.ChatNode
+        return DeviceRole(flags & 0x0F)
 
     @staticmethod
     def _read_uint16_le(buffer: bytes, offset: int) -> int:

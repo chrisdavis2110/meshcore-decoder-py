@@ -38,12 +38,16 @@ def get_payload_version_name(version: PayloadVersion) -> str:
 def get_device_role_name(role: DeviceRole) -> str:
     """Get human-readable name for DeviceRole enum value"""
     mapping = {
+        DeviceRole.NoRole: 'None',
         DeviceRole.ChatNode: 'Chat Node',
         DeviceRole.Repeater: 'Repeater',
         DeviceRole.RoomServer: 'Room Server',
         DeviceRole.Sensor: 'Sensor',
     }
-    return mapping.get(role, f"Unknown ({role})")
+    if role in mapping:
+        return mapping[role]
+    value = role.value if isinstance(role, DeviceRole) else role
+    return f"Unknown ({value})"
 
 
 def get_request_type_name(request_type: RequestType) -> str:

@@ -45,10 +45,22 @@ class PayloadVersion(Enum):
 
 
 class DeviceRole(Enum):
+    """Advert role (lower 4 bits of appdata flags). See AdvertDataHelpers.h ADV_TYPE_*."""
+    NoRole = 0x00      # ADV_TYPE_NONE
     ChatNode = 0x01
     Repeater = 0x02
     RoomServer = 0x03
     Sensor = 0x04
+
+    @classmethod
+    def _missing_(cls, value):
+        """Keep unknown role values (5-15) instead of reporting them as a chat node."""
+        if isinstance(value, int) and 0 <= value <= 0x0F:
+            member = object.__new__(cls)
+            member._value_ = value
+            member._name_ = f'Unknown_0x{value:X}'
+            return member
+        return None
 
 
 class AdvertFlags(Enum):

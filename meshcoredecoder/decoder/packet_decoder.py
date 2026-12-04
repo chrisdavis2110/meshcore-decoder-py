@@ -6,6 +6,7 @@ Main packet decoder - orchestrates all payload decoders.
 Packet layout: docs/packet_format.md. Payload formats: docs/payloads.md.
 """
 
+import hashlib
 from typing import Optional, Dict, Any, List, Tuple
 from ..types.packet import DecodedPacket, PacketStructure, PacketSegment, PayloadSegment, HeaderBreakdown
 from ..types.enums import RouteType, PayloadType, PayloadVersion
@@ -31,6 +32,22 @@ from .payload_decoders.multipart import MultipartPayloadDecoder
 
 class MeshCorePacketDecoder:
     """Main packet decoder for MeshCore packets"""
+
+    # Payload decoders that take (payload_bytes, options). TRACE also needs the packet path.
+    # Reserved types (0x0C-0x0E) and RAW_CUSTOM have no decoder: raw bytes only.
+    _PAYLOAD_DECODERS = {
+        PayloadType.Advert: AdvertPayloadDecoder,
+        PayloadType.GroupText: GroupTextPayloadDecoder,
+        PayloadType.GroupData: GroupDataPayloadDecoder,
+        PayloadType.Request: RequestPayloadDecoder,
+        PayloadType.Response: ResponsePayloadDecoder,
+        PayloadType.AnonRequest: AnonRequestPayloadDecoder,
+        PayloadType.Ack: AckPayloadDecoder,
+        PayloadType.Path: PathPayloadDecoder,
+        PayloadType.TextMessage: TextMessagePayloadDecoder,
+        PayloadType.Control: ControlPayloadDecoder,
+        PayloadType.Multipart: MultipartPayloadDecoder,
+    }
 
     @staticmethod
     def decode(hex_data: str, options: Optional[DecryptionOptions] = None) -> DecodedPacket:
@@ -59,38 +76,17 @@ class MeshCorePacketDecoder:
     @staticmethod
     def _parse_internal(hex_data: str, include_structure: bool, options: Optional[DecryptionOptions]) -> Dict[str, Any]:
         """Internal unified parsing method"""
-        bytes_data = hex_to_bytes(hex_data)
-        segments: List[PacketSegment] = []
+        try:
+            bytes_data = hex_to_bytes(hex_data)
+        except ValueError as error:
+            return MeshCorePacketDecoder._error_result(hex_data, 0, str(error))
 
         if len(bytes_data) < 2:
-            error_packet = DecodedPacket(
-                message_hash='',
-                route_type=RouteType.Flood,
-                payload_type=PayloadType.RawCustom,
-                payload_version=PayloadVersion.Version1,
-                path_length=0,
-                path=None,
-                payload={'raw': '', 'decoded': None},
-                total_bytes=len(bytes_data),
-                is_valid=False,
-                errors=['Packet too short (minimum 2 bytes required)']
+            return MeshCorePacketDecoder._error_result(
+                hex_data, len(bytes_data), 'Packet too short (minimum 2 bytes required)'
             )
 
-            error_structure = PacketStructure(
-                segments=[],
-                total_bytes=len(bytes_data),
-                raw_hex=hex_data.upper(),
-                message_hash='',
-                payload={
-                    'segments': [],
-                    'hex': '',
-                    'start_byte': 0,
-                    'type': 'Unknown'
-                }
-            )
-
-            return {'packet': error_packet, 'structure': error_structure}
-
+        segments: List[PacketSegment] = []
         try:
             offset = 0
 
@@ -162,24 +158,10 @@ class MeshCorePacketDecoder:
             path_length_byte = bytes_data[offset]
             path_hash_size, path_hop_count, path_byte_length = MeshCorePacketDecoder._decode_path_len_byte(path_length_byte)
 
-            payload_start = offset + 1
-            remaining_after_path = len(bytes_data) - payload_start
-
-            # Use legacy (raw path byte count) only when:
-            # - Reserved hash size (bits 7:6 = 11), or
-            # - Path would extend past packet (path_byte_length > remaining_after_path).
-            # Do NOT use min_payload to trigger legacy; valid new-encoding packets can have small payloads.
-            use_legacy = False
-            if path_hash_size == 4:
-                use_legacy = True
-            elif path_byte_length > remaining_after_path:
-                use_legacy = True
-
-            if use_legacy:
-                # Legacy: path_length byte = raw path byte count (1 byte per hop). Cap at packet and MAX_PATH_SIZE (64).
-                path_byte_length = min(path_length_byte, remaining_after_path, 64)
-                path_hop_count = path_byte_length
-                path_hash_size = 1
+            # Same rules as firmware Packet::readFrom / Packet::isValidPathLen
+            path_error = MeshCorePacketDecoder._path_len_error(path_hash_size, path_byte_length)
+            if path_error:
+                raise ValueError(path_error)
 
             if include_structure:
                 hash_desc = f' × {path_hash_size}-byte hashes' if path_hash_size > 1 else ''
@@ -203,6 +185,8 @@ class MeshCorePacketDecoder:
 
             if len(bytes_data) < offset + path_byte_length:
                 raise ValueError('Packet too short for path data')
+            if len(bytes_data) <= offset + path_byte_length:
+                raise ValueError('No payload data found')
 
             # Convert path data to list of hex strings (one per hop, hash_size bytes each)
             path: Optional[List[str]] = None
@@ -258,90 +242,28 @@ class MeshCorePacketDecoder:
                     value=bytes_to_hex(bytes_data[offset:])
                 ))
 
-            # Decode payload based on type
+            # Decode payload based on type. One per-call options dict: the caller's
+            # DecryptionOptions object is passed through untouched (never mutated).
             decoded_payload = None
             payload_segments: List[PayloadSegment] = []
+            decoder_options: Dict[str, Any] = {
+                'include_segments': include_structure,
+                'segment_offset': 0,
+                'decryption_options': options,
+            }
 
-            if payload_type == PayloadType.Advert:
-                result = AdvertPayloadDecoder.decode(payload_bytes, {'include_segments': include_structure, 'segment_offset': 0})
-                decoded_payload = result
-                if result and hasattr(result, 'segments') and result.segments:
-                    payload_segments.extend(result.segments)
-                if decoded_payload is not None:
-                    decoded_payload.hash_mode = path_hash_size
-            elif payload_type == PayloadType.Trace:
-                result = TracePayloadDecoder.decode(payload_bytes, path, {'include_segments': include_structure, 'segment_offset': 0})
-                decoded_payload = result
-                if result and hasattr(result, 'segments') and result.segments:
-                    payload_segments.extend(result.segments)
-            elif payload_type == PayloadType.GroupText:
-                decoder_options = options.__dict__ if options else {}
-                decoder_options['include_segments'] = include_structure
-                decoder_options['segment_offset'] = 0
-                result = GroupTextPayloadDecoder.decode(payload_bytes, options)
-                decoded_payload = result
-                if result and hasattr(result, 'segments') and result.segments:
-                    payload_segments.extend(result.segments)
-            elif payload_type == PayloadType.GroupData:
-                decoder_options = options.__dict__ if options else {}
-                decoder_options['include_segments'] = include_structure
-                decoder_options['segment_offset'] = 0
-                result = GroupDataPayloadDecoder.decode(payload_bytes, options)
-                decoded_payload = result
-                if result and hasattr(result, 'segments') and result.segments:
-                    payload_segments.extend(result.segments)
-            elif payload_type == PayloadType.Request:
-                decoder_options = options.__dict__ if options else {}
-                decoder_options['include_segments'] = include_structure
-                decoder_options['segment_offset'] = 0
-                result = RequestPayloadDecoder.decode(payload_bytes, options if options else decoder_options)
-                decoded_payload = result
-                if result and hasattr(result, 'segments') and result.segments:
-                    payload_segments.extend(result.segments)
-            elif payload_type == PayloadType.Response:
-                decoder_options = options.__dict__ if options else {}
-                decoder_options['include_segments'] = include_structure
-                decoder_options['segment_offset'] = 0
-                result = ResponsePayloadDecoder.decode(payload_bytes, options if options else decoder_options)
-                decoded_payload = result
-                if result and hasattr(result, 'segments') and result.segments:
-                    payload_segments.extend(result.segments)
-            elif payload_type == PayloadType.AnonRequest:
-                decoder_options = options.__dict__ if options else {}
-                decoder_options['include_segments'] = include_structure
-                decoder_options['segment_offset'] = 0
-                result = AnonRequestPayloadDecoder.decode(payload_bytes, options if options else decoder_options)
-                decoded_payload = result
-                if result and hasattr(result, 'segments') and result.segments:
-                    payload_segments.extend(result.segments)
-            elif payload_type == PayloadType.Ack:
-                result = AckPayloadDecoder.decode(payload_bytes, {'include_segments': include_structure, 'segment_offset': 0})
-                decoded_payload = result
-                if result and hasattr(result, 'segments') and result.segments:
-                    payload_segments.extend(result.segments)
-            elif payload_type == PayloadType.Path:
-                decoder_options = options.__dict__ if options else {}
-                decoder_options['include_segments'] = include_structure
-                decoder_options['segment_offset'] = 0
-                decoded_payload = PathPayloadDecoder.decode(payload_bytes, options if options else decoder_options)
-            elif payload_type == PayloadType.TextMessage:
-                decoder_options = options.__dict__ if options else {}
-                decoder_options['include_segments'] = include_structure
-                decoder_options['segment_offset'] = 0
-                decoded_payload = TextMessagePayloadDecoder.decode(payload_bytes, options if options else decoder_options)
-            elif payload_type == PayloadType.Control:
-                result = ControlPayloadDecoder.decode(payload_bytes, {'include_segments': include_structure, 'segment_offset': 0})
-                decoded_payload = result
-                if result and hasattr(result, 'segments') and result.segments:
-                    payload_segments.extend(result.segments)
-            elif payload_type == PayloadType.Multipart:
-                result = MultipartPayloadDecoder.decode(payload_bytes, {'include_segments': include_structure, 'segment_offset': 0})
-                decoded_payload = result
-                if result and hasattr(result, 'segments') and result.segments:
-                    payload_segments.extend(result.segments)
-            elif payload_type in (PayloadType.Reserved0C, PayloadType.Reserved0D, PayloadType.Reserved0E):
-                # Reserved payload types: show raw only
-                decoded_payload = None
+            if payload_type == PayloadType.Trace:
+                decoded_payload = TracePayloadDecoder.decode(payload_bytes, path, decoder_options)
+            else:
+                decoder = MeshCorePacketDecoder._PAYLOAD_DECODERS.get(payload_type)
+                if decoder is not None:
+                    decoded_payload = decoder.decode(payload_bytes, decoder_options)
+
+            if payload_type == PayloadType.Advert and decoded_payload is not None:
+                decoded_payload.hash_mode = path_hash_size
+
+            if decoded_payload is not None and getattr(decoded_payload, 'segments', None):
+                payload_segments.extend(decoded_payload.segments)
 
             # If no segments were generated and we need structure, show basic payload info
             if include_structure and len(payload_segments) == 0 and len(bytes_data) > offset:
@@ -357,6 +279,10 @@ class MeshCorePacketDecoder:
             message_hash = MeshCorePacketDecoder._calculate_message_hash(
                 bytes_data, route_type, payload_type, payload_version, path_byte_length_override=path_byte_length
             )
+            packet_hash = MeshCorePacketDecoder.calculate_packet_hash(
+                payload_type, path_length_byte, payload_bytes
+            )
+
             transport_scope_matches = None
             if (
                 options
@@ -370,6 +296,7 @@ class MeshCorePacketDecoder:
                     options.transport_scope_names,
                 )
 
+            warnings = MeshCorePacketDecoder._sanity_warnings(route_type, payload_type)
 
             packet = DecodedPacket(
                 message_hash=message_hash,
@@ -385,12 +312,14 @@ class MeshCorePacketDecoder:
                 path_byte_length=path_byte_length,
                 path_hash_size=path_hash_size if path_hash_size != 1 else None,
                 transport_scope_matches=transport_scope_matches,
+                packet_hash=packet_hash,
+                warnings=warnings,
             )
 
             structure = PacketStructure(
                 segments=segments,
                 total_bytes=len(bytes_data),
-                raw_hex=hex_data.upper(),
+                raw_hex=bytes_to_hex(bytes_data),
                 message_hash=message_hash,
                 payload={
                     'segments': payload_segments,
@@ -403,33 +332,36 @@ class MeshCorePacketDecoder:
             return {'packet': packet, 'structure': structure}
 
         except Exception as error:
-            error_packet = DecodedPacket(
-                message_hash='',
-                route_type=RouteType.Flood,
-                payload_type=PayloadType.RawCustom,
-                payload_version=PayloadVersion.Version1,
-                path_length=0,
-                path=None,
-                payload={'raw': '', 'decoded': None},
-                total_bytes=len(bytes_data),
-                is_valid=False,
-                errors=[str(error)]
-            )
+            return MeshCorePacketDecoder._error_result(hex_data, len(bytes_data), str(error))
 
-            error_structure = PacketStructure(
-                segments=[],
-                total_bytes=len(bytes_data),
-                raw_hex=hex_data.upper(),
-                message_hash='',
-                payload={
-                    'segments': [],
-                    'hex': '',
-                    'start_byte': 0,
-                    'type': 'Unknown'
-                }
-            )
-
-            return {'packet': error_packet, 'structure': error_structure}
+    @staticmethod
+    def _error_result(hex_data: str, total_bytes: int, error: str) -> Dict[str, Any]:
+        """Packet + structure pair for input that could not be decoded."""
+        error_packet = DecodedPacket(
+            message_hash='',
+            route_type=RouteType.Flood,
+            payload_type=PayloadType.RawCustom,
+            payload_version=PayloadVersion.Version1,
+            path_length=0,
+            path=None,
+            payload={'raw': '', 'decoded': None},
+            total_bytes=total_bytes,
+            is_valid=False,
+            errors=[error]
+        )
+        error_structure = PacketStructure(
+            segments=[],
+            total_bytes=total_bytes,
+            raw_hex=hex_data.upper(),
+            message_hash='',
+            payload={
+                'segments': [],
+                'hex': '',
+                'start_byte': 0,
+                'type': 'Unknown'
+            }
+        )
+        return {'packet': error_packet, 'structure': error_structure}
 
     @staticmethod
     def _parse_internal_with_verification(hex_data: str, include_structure: bool, options: Optional[DecryptionOptions]) -> Dict[str, Any]:
@@ -475,15 +407,24 @@ class MeshCorePacketDecoder:
                     if include_structure and hasattr(verified_advert, 'segments') and verified_advert.segments:
                         result['structure'].payload['segments'] = verified_advert.segments
             except Exception as error:
-                print(f'Signature verification failed: {error}')
+                # Library code: record the failure on the advert instead of printing
+                advert_payload = result['packet'].payload['decoded']
+                advert_payload.signature_valid = False
+                advert_payload.signature_error = str(error)
+                advert_payload.errors = list(advert_payload.errors or []) + [
+                    f'Signature verification failed: {error}'
+                ]
 
         return result
 
     @staticmethod
     def validate(hex_data: str) -> ValidationResult:
         """Validate packet format without full decoding"""
-        bytes_data = hex_to_bytes(hex_data)
         errors: List[str] = []
+        try:
+            bytes_data = hex_to_bytes(hex_data)
+        except ValueError as error:
+            return ValidationResult(is_valid=False, errors=[str(error)])
 
         if len(bytes_data) < 2:
             errors.append('Packet too short (minimum 2 bytes required)')
@@ -498,6 +439,7 @@ class MeshCorePacketDecoder:
             if route_type in (RouteType.TransportFlood, RouteType.TransportDirect):
                 if len(bytes_data) < offset + 4:
                     errors.append('Packet too short for transport codes')
+                    return ValidationResult(is_valid=False, errors=errors)
                 offset += 4
 
             # Check path (multi-byte encoding)
@@ -507,8 +449,9 @@ class MeshCorePacketDecoder:
                 path_len_byte = bytes_data[offset]
                 offset += 1
                 hash_size, hop_count, byte_length = MeshCorePacketDecoder._decode_path_len_byte(path_len_byte)
-                if hash_size == 4:
-                    errors.append('Invalid path length byte: reserved hash size (bits 7:6 = 11)')
+                path_error = MeshCorePacketDecoder._path_len_error(hash_size, byte_length)
+                if path_error:
+                    errors.append(path_error)
                 if len(bytes_data) < offset + byte_length:
                     errors.append('Packet too short for path data')
                 offset += byte_length
@@ -535,23 +478,46 @@ class MeshCorePacketDecoder:
         byte_length = hop_count * hash_size
         return (hash_size, hop_count, byte_length)
 
+    MAX_PATH_SIZE = 64  # firmware MAX_PATH_SIZE
+
     @staticmethod
-    def _min_payload_for_type(payload_type: PayloadType) -> int:
-        """Minimum payload size in bytes for the payload type (for path-length fallback)."""
-        mins = {
-            PayloadType.Advert: 101,      # public_key(32) + timestamp(4) + signature(64) + flags(1)
-            PayloadType.AnonRequest: 35,  # dest(1) + pubkey(32) + MAC(2)
-            PayloadType.Trace: 9,
-            PayloadType.Ack: 4,
-            PayloadType.Control: 1,
-            PayloadType.Request: 4,
-            PayloadType.Response: 4,
-            PayloadType.TextMessage: 4,
-            PayloadType.Path: 4,
-            PayloadType.GroupText: 3,
-            PayloadType.GroupData: 3,
-        }
-        return mins.get(payload_type, 0)
+    def _sanity_warnings(route_type: RouteType, payload_type: PayloadType) -> List[str]:
+        """Warnings for packets that parse but that firmware never sends this way."""
+        warnings: List[str] = []
+        if payload_type == PayloadType.Trace and route_type in (RouteType.Flood, RouteType.TransportFlood):
+            # Mesh::onRecvPacket only handles TRACE when direct-routed; it is never flooded.
+            warnings.append(
+                'TRACE packet on a flood route: firmware only sends TRACE direct-routed. '
+                'Is this a complete packet (header + path length + path + payload), '
+                'not just a payload?'
+            )
+        return warnings
+
+    @staticmethod
+    def _path_len_error(hash_size: int, byte_length: int) -> Optional[str]:
+        """Error message if the path length byte is invalid (firmware Packet::isValidPathLen), else None."""
+        if hash_size == 4:
+            return 'Invalid path length byte: reserved hash size (bits 7:6 = 11)'
+        if byte_length > MeshCorePacketDecoder.MAX_PATH_SIZE:
+            return (
+                f'Invalid path length byte: {byte_length} path bytes exceeds '
+                f'maximum of {MeshCorePacketDecoder.MAX_PATH_SIZE}'
+            )
+        return None
+
+    @staticmethod
+    def calculate_packet_hash(payload_type: PayloadType, path_len_byte: int, payload: bytes) -> str:
+        """
+        Firmware-compatible packet hash (Packet::calculatePacketHash): first 8 bytes of
+        SHA256(payload_type [+ path_len byte for TRACE] + payload), as uppercase hex.
+        This is what repeaters use for duplicate detection.
+        """
+        sha = hashlib.sha256()
+        sha.update(bytes([payload_type.value]))
+        if payload_type == PayloadType.Trace:
+            sha.update(bytes([path_len_byte]))
+        sha.update(payload)
+        return sha.digest()[:8].hex().upper()
 
     @staticmethod
     def _calculate_message_hash(

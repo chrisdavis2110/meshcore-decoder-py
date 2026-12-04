@@ -5,6 +5,7 @@ MIT License
 Ed25519 signature verification for MeshCore packets
 """
 
+import logging
 from typing import Optional
 from ..utils.hex import hex_to_bytes, bytes_to_hex
 
@@ -12,6 +13,7 @@ try:
     from cryptography.hazmat.primitives.asymmetric import ed25519
     from cryptography.hazmat.backends import default_backend
     CRYPTOGRAPHY_AVAILABLE = True
+    ED25519_MODULE_AVAILABLE = False
 except ImportError:
     try:
         import ed25519 as ed25519_module
@@ -20,7 +22,11 @@ except ImportError:
     except ImportError:
         CRYPTOGRAPHY_AVAILABLE = False
         ED25519_MODULE_AVAILABLE = False
-        print("Warning: No Ed25519 library available. Signature verification disabled.")
+
+logger = logging.getLogger(__name__)
+
+if not CRYPTOGRAPHY_AVAILABLE and not ED25519_MODULE_AVAILABLE:
+    logger.warning("No Ed25519 library available. Signature verification disabled.")
 
 
 class Ed25519SignatureVerifier:
@@ -57,7 +63,7 @@ class Ed25519SignatureVerifier:
 
             return False
         except Exception as error:
-            print(f'Ed25519 signature verification failed: {error}')
+            logger.debug('Ed25519 signature verification failed: %s', error)
             return False
 
     @staticmethod
@@ -89,7 +95,7 @@ class Ed25519SignatureVerifier:
         elif ED25519_MODULE_AVAILABLE:
             return Ed25519SignatureVerifier._verify_with_ed25519_module(signature, message, public_key)
         else:
-            print("No Ed25519 library available for verification")
+            logger.warning("No Ed25519 library available for verification")
             return False
 
     @staticmethod
@@ -100,7 +106,7 @@ class Ed25519SignatureVerifier:
             public_key_obj.verify(signature, message)
             return True
         except Exception as e:
-            print(f'Cryptography library verification error: {e}')
+            logger.debug('Cryptography library verification error: %r', e)
             return False
 
     @staticmethod
@@ -108,11 +114,11 @@ class Ed25519SignatureVerifier:
         """Verify using ed25519 module"""
         try:
             # Create public key object
-            public_key_obj = ed25519_mod.VerifyingKey(public_key)
+            public_key_obj = ed25519_module.VerifyingKey(public_key)
             public_key_obj.verify(signature, message)
             return True
         except Exception as e:
-            print(f'Ed25519 module verification error: {e}')
+            logger.debug('Ed25519 module verification error: %r', e)
             return False
 
     @staticmethod

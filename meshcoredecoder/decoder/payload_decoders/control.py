@@ -78,7 +78,7 @@ class ControlPayloadDecoder:
                 parsed['prefix_only'] = bool(lower_bits & 0x01)
                 parsed['type_filter'] = type_filter
                 parsed['type_filter_hex'] = f'0x{type_filter:02x}'
-                if len(data_bytes) >= 9:
+                if len(data_bytes) >= 5:
                     tag = (
                         data_bytes[1] |
                         (data_bytes[2] << 8) |
@@ -87,7 +87,7 @@ class ControlPayloadDecoder:
                     )
                     parsed['tag'] = tag
                     parsed['tag_hex'] = f'0x{tag:08x}'
-                if len(data_bytes) >= 13:
+                if len(data_bytes) >= 9:
                     since = (
                         data_bytes[5] |
                         (data_bytes[6] << 8) |
@@ -105,7 +105,7 @@ class ControlPayloadDecoder:
                         end_byte=segment_offset + offset,
                         value=f'{type_filter:02x}'
                     ))
-                    if len(data_bytes) >= 9:
+                    if len(data_bytes) >= 5:
                         segments.append(PayloadSegment(
                             name='Tag',
                             description=f'Random tag from sender: 0x{parsed["tag"]:08x}',
@@ -113,7 +113,7 @@ class ControlPayloadDecoder:
                             end_byte=segment_offset + offset + 4,
                             value=bytes_to_hex(data_bytes[1:5])
                         ))
-                    if len(data_bytes) >= 13:
+                    if len(data_bytes) >= 9:
                         segments.append(PayloadSegment(
                             name='Since',
                             description=f'Epoch timestamp (optional): {parsed["since"]}',
@@ -122,7 +122,7 @@ class ControlPayloadDecoder:
                             value=bytes_to_hex(data_bytes[5:9])
                         ))
 
-            elif sub_type == CONTROL_SUB_TYPE_DISCOVER_RESP and len(data_bytes) >= 6:
+            elif sub_type == CONTROL_SUB_TYPE_DISCOVER_RESP and len(data_bytes) >= 5:
                 # DISCOVER_RESP: snr(1, signed, SNR*4), tag(4), pubkey(8 or 32)
                 snr_raw = data_bytes[0]
                 snr_signed = snr_raw - 256 if snr_raw > 127 else snr_raw
@@ -139,8 +139,8 @@ class ControlPayloadDecoder:
                 parsed['snr_db'] = round(snr_db, 2)
                 parsed['tag'] = tag
                 parsed['tag_hex'] = f'0x{tag:08x}'
-                if len(data_bytes) >= 6 + 8:
-                    pubkey_len = 32 if len(data_bytes) >= 6 + 32 else 8
+                if len(data_bytes) >= 5 + 8:
+                    pubkey_len = 32 if len(data_bytes) >= 5 + 32 else 8
                     pubkey_hex = bytes_to_hex(data_bytes[5:5 + pubkey_len])
                     parsed['pubkey_len'] = pubkey_len
                     parsed['pubkey'] = pubkey_hex
@@ -160,8 +160,8 @@ class ControlPayloadDecoder:
                         end_byte=segment_offset + offset + 4,
                         value=bytes_to_hex(data_bytes[1:5])
                     ))
-                    if len(data_bytes) >= 6 + 8:
-                        pubkey_len = 32 if len(data_bytes) >= 6 + 32 else 8
+                    if len(data_bytes) >= 5 + 8:
+                        pubkey_len = 32 if len(data_bytes) >= 5 + 32 else 8
                         segments.append(PayloadSegment(
                             name='Pubkey',
                             description=f'Node ID or prefix ({pubkey_len} bytes)',

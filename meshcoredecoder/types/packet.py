@@ -24,9 +24,13 @@ class DecodedPacket:
         path_byte_length: Optional[int] = None,
         path_hash_size: Optional[int] = None,
         transport_scope_matches: Optional[List[str]] = None,
+        packet_hash: Optional[str] = None,
+        warnings: Optional[List[str]] = None,
     ):
         # Packet metadata
         self.message_hash = message_hash
+        # Firmware-compatible hash (Packet::calculatePacketHash), 8 bytes hex
+        self.packet_hash = packet_hash
 
         # Header information
         self.route_type = route_type
@@ -51,6 +55,8 @@ class DecodedPacket:
         self.total_bytes = total_bytes
         self.is_valid = is_valid
         self.errors = errors or []
+        # Non-fatal oddities (packet decodes, but looks wrong or incomplete)
+        self.warnings = warnings or []
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary for JSON serialization"""
@@ -69,6 +75,8 @@ class DecodedPacket:
             'isValid': self.is_valid
         }
 
+        if self.packet_hash:
+            result['packetHash'] = self.packet_hash
         if self.transport_codes:
             result['transportCodes'] = list(self.transport_codes)
         if self.transport_scope_matches is not None:
@@ -80,6 +88,8 @@ class DecodedPacket:
 
         if self.errors:
             result['errors'] = self.errors
+        if self.warnings:
+            result['warnings'] = self.warnings
 
         # Recursively convert decoded payload if it exists
         if self.payload.get('decoded') and hasattr(self.payload['decoded'], 'to_dict'):
@@ -106,6 +116,18 @@ class PacketSegment:
         self.value = value
         self.header_breakdown = header_breakdown
 
+    def to_dict(self) -> Dict[str, Any]:
+        result = {
+            'name': self.name,
+            'description': self.description,
+            'startByte': self.start_byte,
+            'endByte': self.end_byte,
+            'value': self.value,
+        }
+        if self.header_breakdown:
+            result['headerBreakdown'] = self.header_breakdown
+        return result
+
 
 class PayloadSegment:
     """Segment of payload structure"""
@@ -124,6 +146,18 @@ class PayloadSegment:
         self.end_byte = end_byte
         self.value = value
         self.decrypted_message = decrypted_message
+
+    def to_dict(self) -> Dict[str, Any]:
+        result = {
+            'name': self.name,
+            'description': self.description,
+            'startByte': self.start_byte,
+            'endByte': self.end_byte,
+            'value': self.value,
+        }
+        if self.decrypted_message:
+            result['decryptedMessage'] = self.decrypted_message
+        return result
 
 
 class HeaderBreakdown:
@@ -152,3 +186,16 @@ class PacketStructure:
         self.raw_hex = raw_hex
         self.message_hash = message_hash
         self.payload = payload
+
+    def to_dict(self) -> Dict[str, Any]:
+        payload = dict(self.payload or {})
+        payload['segments'] = [seg.to_dict() for seg in payload.get('segments', [])]
+        if 'start_byte' in payload:
+            payload['startByte'] = payload.pop('start_byte')
+        return {
+            'segments': [seg.to_dict() for seg in self.segments],
+            'totalBytes': self.total_bytes,
+            'rawHex': self.raw_hex,
+            'messageHash': self.message_hash,
+            'payload': payload,
+        }
