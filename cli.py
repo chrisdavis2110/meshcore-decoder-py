@@ -33,6 +33,20 @@ def print_formatted_packet(packet, keys: Optional[List[str]] = None):
 
     print(f'{bold("Message Hash:")} {packet.message_hash}')
     print(f'{bold("Route Type:")} {get_route_type_name(packet.route_type)}')
+    if packet.transport_codes:
+        tc1, tc2 = packet.transport_codes[0], packet.transport_codes[1]
+        print(
+            f'{bold("Transport Codes:")} '
+            f'0x{tc1:04x} 0x{tc2:04x} (code 1 = region scope, code 2 = reserved)'
+        )
+    if packet.transport_scope_matches is not None:
+        msm = packet.transport_scope_matches
+        if len(msm) == 1:
+            print(f'{bold("Scope:")} {msm[0]}')
+        elif len(msm) > 1:
+            print(f'{bold("Scope:")} {", ".join(msm)} (ambiguous)')
+        else:
+            print(f'{bold("Scope:")} no match among provided --scope names')
     print(f'{bold("Payload Type:")} {get_payload_type_name(packet.payload_type)}')
     print(f'{bold("Total Bytes:")} {packet.total_bytes}')
 
@@ -126,9 +140,16 @@ def show_payload_details(payload):
             if decrypted.get('message'):
                 print(f'{bold("Message:")} {decrypted["message"]}')
         else:
-            print('\n🔒 Encrypted (channel shared key required)')
+            if getattr(group_text, 'decryption_error', None):
+                print(f'\n🔒 {bold("Decryption failed:")} {group_text.decryption_error}')
+                print(
+                    f'{bold("Note:")} A key was supplied for channel hash 0x{group_text.channel_hash}, '
+                    'but the ciphertext does not verify (truncated hex, different key than sender, or capture corruption).'
+                )
+            else:
+                print('\n🔒 Encrypted (channel shared key required)')
+                print(f'{bold("Note:")} To decrypt, provide channel shared key for hash 0x{group_text.channel_hash}')
             print(f'{bold("Ciphertext:")} {group_text.ciphertext[:64]}...')
-            print(f'{bold("Note:")} To decrypt, provide channel shared key for hash 0x{group_text.channel_hash}')
 
     elif payload_type == PayloadType.Request:
         request = payload
@@ -894,6 +915,17 @@ def main():
     decode_parser.add_argument('-j', '--json', action='store_true', help='Output as JSON instead of formatted text')
     decode_parser.add_argument('-s', '--structure', action='store_true', help='Show detailed packet structure analysis')
     decode_parser.add_argument('--verify', action='store_true', help='Verify Ed25519 signatures (async)')
+    decode_parser.add_argument(
+        '--scope',
+        action='append',
+        dest='scopes',
+        metavar='NAME',
+        help=(
+            'Public / hashtag-style transport region name to match against transport_code_1 '
+            '(repeatable). Uses the same derivation as MeshCore auto regions; '
+            'private $ regions are skipped unless you add key support later.'
+        ),
+    )
 
     # Validate command
     validate_parser = subparsers.add_parser('validate', help='Validate packet format')
@@ -989,8 +1021,12 @@ def decode_command(args):
         if key_store_data:
             key_store = MeshCoreKeyStore(key_store_data)
 
-        # Create decryption options
-        options = DecryptionOptions(key_store=key_store) if key_store else None
+        # Create decryption options (keys and/or transport scope names)
+        scope_names = getattr(args, 'scopes', None)
+        if key_store or scope_names:
+            options = DecryptionOptions(key_store=key_store, transport_scope_names=scope_names)
+        else:
+            options = None
 
         # Decode packet
         if args.verify:

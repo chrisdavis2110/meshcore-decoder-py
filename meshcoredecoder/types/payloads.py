@@ -154,6 +154,7 @@ class GroupTextPayload(BasePayload):
         ciphertext: str,
         ciphertext_length: int,
         decrypted: Optional[Dict[str, Any]] = None,
+        decryption_error: Optional[str] = None,
         **kwargs
     ):
         super().__init__(**kwargs)
@@ -162,6 +163,7 @@ class GroupTextPayload(BasePayload):
         self.ciphertext = ciphertext
         self.ciphertext_length = ciphertext_length
         self.decrypted = decrypted
+        self.decryption_error = decryption_error
 
 
 class GroupDataPayload(BasePayload):

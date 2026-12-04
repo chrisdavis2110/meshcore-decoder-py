@@ -101,6 +101,7 @@ class GroupTextPayloadDecoder:
             if options.key_store and options.key_store.has_channel_key(channel_hash):
                 # Try all possible keys for this hash (handles collisions)
                 channel_keys = options.key_store.get_channel_keys(channel_hash)
+                last_decrypt_error: Optional[str] = None
 
                 for channel_key in channel_keys:
                     decryption_result = ChannelCrypto.decrypt_group_text_message(
@@ -112,6 +113,11 @@ class GroupTextPayloadDecoder:
                     if decryption_result.success and decryption_result.data:
                         group_text.decrypted = decryption_result.data
                         break  # Stop trying keys once we find one that works
+                    if decryption_result.error:
+                        last_decrypt_error = decryption_result.error
+
+                if not group_text.decrypted and last_decrypt_error:
+                    group_text.decryption_error = last_decrypt_error
 
             if isinstance(options, dict) and options.get('include_segments'):
                 group_text.segments = segments

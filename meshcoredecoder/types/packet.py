@@ -23,6 +23,7 @@ class DecodedPacket:
         errors: Optional[List[str]] = None,
         path_byte_length: Optional[int] = None,
         path_hash_size: Optional[int] = None,
+        transport_scope_matches: Optional[List[str]] = None,
     ):
         # Packet metadata
         self.message_hash = message_hash
@@ -38,6 +39,10 @@ class DecodedPacket:
         self.path = path
         self.path_byte_length = path_byte_length if path_byte_length is not None else path_length
         self.path_hash_size = path_hash_size  # 1, 2, or 3 bytes per hop
+
+        # When ``DecryptionOptions.transport_scope_names`` was set and the packet
+        # carried transport codes: names from that list that verify for this payload.
+        self.transport_scope_matches = transport_scope_matches
 
         # Payload data
         self.payload = payload
@@ -66,6 +71,8 @@ class DecodedPacket:
 
         if self.transport_codes:
             result['transportCodes'] = list(self.transport_codes)
+        if self.transport_scope_matches is not None:
+            result['transportScopeMatches'] = list(self.transport_scope_matches)
         if getattr(self, 'path_byte_length', None) is not None and self.path_byte_length != self.path_length:
             result['pathByteLength'] = self.path_byte_length
         if getattr(self, 'path_hash_size', None) is not None:

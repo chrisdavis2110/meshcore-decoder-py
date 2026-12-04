@@ -13,6 +13,7 @@ from ..utils.hex import hex_to_bytes, byte_to_hex, bytes_to_hex, number_to_hex
 from ..utils.enum_names import get_route_type_name, get_payload_type_name
 from ..types.crypto import DecryptionOptions, ValidationResult, CryptoKeyStore
 from ..crypto.key_manager import MeshCoreKeyStore
+from ..transport_scope import match_transport_scopes
 
 from .payload_decoders.ack import AckPayloadDecoder
 from .payload_decoders.trace import TracePayloadDecoder
@@ -350,6 +351,19 @@ class MeshCorePacketDecoder:
             message_hash = MeshCorePacketDecoder._calculate_message_hash(
                 bytes_data, route_type, payload_type, payload_version, path_byte_length_override=path_byte_length
             )
+            transport_scope_matches = None
+            if (
+                options
+                and options.transport_scope_names
+                and transport_codes is not None
+            ):
+                transport_scope_matches = match_transport_scopes(
+                    transport_codes[0],
+                    payload_type.value,
+                    payload_bytes,
+                    options.transport_scope_names,
+                )
+
 
             packet = DecodedPacket(
                 message_hash=message_hash,
@@ -364,6 +378,7 @@ class MeshCorePacketDecoder:
                 is_valid=True,
                 path_byte_length=path_byte_length,
                 path_hash_size=path_hash_size if path_hash_size != 1 else None,
+                transport_scope_matches=transport_scope_matches,
             )
 
             structure = PacketStructure(
