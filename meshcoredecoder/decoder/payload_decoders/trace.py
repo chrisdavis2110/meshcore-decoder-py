@@ -84,28 +84,32 @@ class TracePayloadDecoder:
             if options.get('include_segments'):
                 segments.append(PayloadSegment(
                     name='Flags',
-                    description=f'Application-defined control flags: 0x{flags:02x} ({flags:08b}b)',
+                    description=f'Flags: 0x{flags:02x} ({flags:08b}b) | Bits 0-1: path hash size = {1 << (flags & 0x03)} byte(s)',
                     start_byte=segment_offset + offset,
                     end_byte=segment_offset + offset,
                     value=f'{flags:02X}'
                 ))
             offset += 1
 
-            # Remaining bytes are path hashes (node hashes in the trace path)
+            # Remaining bytes are the route to trace. Firmware v1.11+: lower 2 bits of flags
+            # select the hash size per hop = 1 << (flags & 0x03) bytes (1, 2, 4 or 8).
+            path_hash_size = 1 << (flags & 0x03)
             path_hashes: List[str] = []
             path_hashes_start = offset
-            while offset < len(payload):
-                path_hashes.append(byte_to_hex(payload[offset]))
-                offset += 1
+            path_bytes = payload[offset:]
+            for i in range(0, len(path_bytes), path_hash_size):
+                path_hashes.append(bytes_to_hex(path_bytes[i:i + path_hash_size]))
+            trailing = len(path_bytes) % path_hash_size
 
             if options.get('include_segments') and path_hashes:
                 path_hashes_display = ' '.join(path_hashes)
+                size_note = f' ({path_hash_size}-byte hashes)' if path_hash_size > 1 else ''
                 segments.append(PayloadSegment(
                     name='Path Hashes',
-                    description=f'Node hashes in trace path: {path_hashes_display}',
+                    description=f'Node hashes in trace path{size_note}: {path_hashes_display}',
                     start_byte=segment_offset + path_hashes_start,
                     end_byte=segment_offset + len(payload) - 1,
-                    value=bytes_to_hex(payload[path_hashes_start:])
+                    value=bytes_to_hex(path_bytes)
                 ))
 
             # Extract SNR values from path field for TRACE packets
@@ -126,8 +130,14 @@ class TracePayloadDecoder:
                 auth_code=auth_code,
                 flags=flags,
                 path_hashes=path_hashes,
-                snr_values=snr_values
+                snr_values=snr_values,
+                path_hash_size=path_hash_size
             )
+            if trailing:
+                result.errors = [
+                    f'Trace path length {len(path_bytes)} is not a multiple of the '
+                    f'{path_hash_size}-byte hash size (last hash is partial)'
+                ]
 
             if options.get('include_segments'):
                 result.segments = segments

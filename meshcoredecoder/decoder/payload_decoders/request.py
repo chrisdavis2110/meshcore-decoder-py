@@ -351,6 +351,34 @@ class RequestPayloadDecoder:
                 parsed['description'] = 'Get owner info (repeater firmware version, name, owner)'
                 parsed['raw'] = bytes_to_hex(request_data) if len(request_data) > 0 else ''
 
+            elif request_type == RequestType.SubscribeTelemetry:
+                # 0x08 - push_tag(4) + timeout_secs(2) + reserved(1) + min_deltas_len(1) + LPP min_deltas
+                if len(request_data) >= 8:
+                    push_tag = int.from_bytes(request_data[0:4], 'little')
+                    timeout_secs = int.from_bytes(request_data[4:6], 'little')
+                    min_deltas_len = request_data[7]
+                    min_deltas = request_data[8:8 + min_deltas_len]
+                    parsed['push_tag'] = push_tag
+                    parsed['push_tag_hex'] = f'0x{push_tag:08x}'
+                    parsed['timeout_secs'] = timeout_secs
+                    parsed['min_deltas_len'] = min_deltas_len
+                    parsed['min_deltas'] = bytes_to_hex(min_deltas)
+                    parsed['description'] = (
+                        f'Subscribe to telemetry push (tag 0x{push_tag:08x}, timeout {timeout_secs}s)'
+                    )
+                    if len(min_deltas) < min_deltas_len:
+                        parsed['error'] = (
+                            f'min_deltas truncated (expected {min_deltas_len} bytes, got {len(min_deltas)})'
+                        )
+                else:
+                    parsed['error'] = f'Request data too short (expected at least 8 bytes, got {len(request_data)})'
+                    parsed['raw'] = bytes_to_hex(request_data)
+
+            elif request_type == RequestType.UnsubscribeTelemetry:
+                # 0x09 - no body
+                parsed['description'] = 'Unsubscribe from telemetry push'
+                parsed['raw'] = bytes_to_hex(request_data) if len(request_data) > 0 else ''
+
             else:
                 # Unknown or Keepalive (deprecated)
                 parsed['raw'] = bytes_to_hex(request_data)
@@ -383,11 +411,8 @@ class RequestPayloadDecoder:
         # Update result with decrypted values
         result.timestamp = timestamp
 
-        # Map request type
-        try:
-            result.request_type = RequestType(request_type_val)
-        except ValueError:
-            result.request_type = RequestType.GetStats  # Default
+        # Map request type (unknown values are kept as Unknown_0xNN, not guessed)
+        result.request_type = RequestType(request_type_val)
 
         # Parse request data based on type
         parsed_request_data = RequestPayloadDecoder._parse_request_data(

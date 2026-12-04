@@ -26,6 +26,7 @@ from .payload_decoders.response import ResponsePayloadDecoder
 from .payload_decoders.anon_request import AnonRequestPayloadDecoder
 from .payload_decoders.text_message import TextMessagePayloadDecoder
 from .payload_decoders.control import ControlPayloadDecoder
+from .payload_decoders.multipart import MultipartPayloadDecoder
 
 
 class MeshCorePacketDecoder:
@@ -330,6 +331,11 @@ class MeshCorePacketDecoder:
                 decoded_payload = TextMessagePayloadDecoder.decode(payload_bytes, options if options else decoder_options)
             elif payload_type == PayloadType.Control:
                 result = ControlPayloadDecoder.decode(payload_bytes, {'include_segments': include_structure, 'segment_offset': 0})
+                decoded_payload = result
+                if result and hasattr(result, 'segments') and result.segments:
+                    payload_segments.extend(result.segments)
+            elif payload_type == PayloadType.Multipart:
+                result = MultipartPayloadDecoder.decode(payload_bytes, {'include_segments': include_structure, 'segment_offset': 0})
                 decoded_payload = result
                 if result and hasattr(result, 'segments') and result.segments:
                     payload_segments.extend(result.segments)

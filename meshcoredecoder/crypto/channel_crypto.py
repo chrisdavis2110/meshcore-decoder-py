@@ -13,6 +13,7 @@ from Crypto.Cipher import AES
 from Crypto.Util.Padding import unpad
 from ..types.crypto import DecryptionResult
 from ..utils.hex import hex_to_bytes, bytes_to_hex
+from ..utils.enum_names import get_group_data_type_name
 
 try:
     from cryptography.hazmat.primitives.asymmetric import x25519, ed25519
@@ -870,6 +871,14 @@ class ChannelCrypto:
                 sender_pubkey_prefix = bytes_to_hex(message_bytes[:4])
                 message_bytes = message_bytes[4:]  # Skip pubkey prefix
 
+            # Firmware (composeMsgPacket): when attempt > 3 the full attempt number is
+            # appended after the null terminator: text + '\0' + attempt.
+            null_pos = message_bytes.find(b'\0')
+            if null_pos >= 0 and null_pos + 1 < len(message_bytes) and message_bytes[null_pos + 1] > 3:
+                attempt = message_bytes[null_pos + 1]
+            if null_pos >= 0:
+                message_bytes = message_bytes[:null_pos]
+
             try:
                 message_text = message_bytes.decode('utf-8')
             except UnicodeDecodeError:
@@ -880,10 +889,12 @@ class ChannelCrypto:
             if null_index >= 0:
                 message_text = message_text[:null_index]
 
+            txt_type_names = {0: 'plain', 1: 'cli_data', 2: 'signed_plain', 3: 'cli_command'}
             result_data = {
                 'timestamp': timestamp,
                 'flags': flags,
                 'txt_type': txt_type,
+                'txt_type_name': txt_type_names.get(txt_type, f'unknown_{txt_type}'),
                 'attempt': attempt,
                 'message': message_text
             }
@@ -1022,78 +1033,44 @@ class ChannelCrypto:
                 'timestamp': timestamp
             }
 
-            if len(decrypted_bytes) >= 8:
-                # Check if byte 4 is a valid request type first (0x01-0x06)
-                # This takes priority over checking for sync_timestamp
-                request_type_byte = decrypted_bytes[4]
-                is_valid_request_type = (0x01 <= request_type_byte <= 0x06)
-
-                if is_valid_request_type:
-                    # Regular request: timestamp(4) + req_type(1) + req_data
-                    request_type = request_type_byte
-                    request_data = decrypted_bytes[5:]
-                    result_data['request_type'] = request_type
-                    result_data['request_data'] = request_data
-                    result_data['type'] = 'request'
-                else:
-                    # Not a valid request type - check if it could be room server or repeater/sensor login
-                    sync_timestamp = (
-                        decrypted_bytes[4] |
-                        (decrypted_bytes[5] << 8) |
-                        (decrypted_bytes[6] << 16) |
-                        (decrypted_bytes[7] << 24)
-                    )
-
-                    # For anonrequest payloads, default to repeater/sensor login
-                    # AnonRequest logins are always repeater/sensor logins, not room server logins
-                    # Repeater/Sensor login: timestamp(4) + password(null-terminated string)
-                    # Password starts at byte 4
-                    password_bytes = decrypted_bytes[4:]
-                    try:
-                        password = password_bytes.decode('utf-8')
-                        null_index = password.find('\0')
-                        if null_index >= 0:
-                            password = password[:null_index]
-                        result_data['password'] = password
-                        result_data['type'] = 'repeater_sensor_login'
-                    except UnicodeDecodeError:
-                        # If it's not valid UTF-8, treat as unknown
-                        result_data['raw'] = bytes_to_hex(decrypted_bytes[4:])
-                        result_data['type'] = 'unknown'
+            # Classification follows simple_repeater MyMesh::onAnonDataRecv:
+            #   byte 4 == 0 or >= 0x20 (printable) -> login, password starts at byte 4
+            #   byte 4 in 0x01..0x03                -> non-login anon request with reply path
+            #   anything else                       -> unknown
+            if len(decrypted_bytes) < 5:
+                result_data['raw'] = bytes_to_hex(decrypted_bytes[4:])
+                result_data['type'] = 'unknown'
             else:
-                # Less than 8 bytes - check if byte 4 is a valid request type
-                if len(decrypted_bytes) >= 5:
-                    request_type_byte = decrypted_bytes[4]
-                    is_valid_request_type = (0x01 <= request_type_byte <= 0x06)
-
-                    if is_valid_request_type:
-                        # Regular request: timestamp(4) + req_type(1) + req_data
-                        request_type = request_type_byte
-                        request_data = decrypted_bytes[5:]
-                        result_data['request_type'] = request_type
-                        result_data['request_data'] = request_data
-                        result_data['type'] = 'request'
+                sub_type = decrypted_bytes[4]
+                if sub_type == 0 or sub_type >= 0x20:
+                    password_bytes = decrypted_bytes[4:].split(b'\0', 1)[0]
+                    result_data['password'] = password_bytes.decode('utf-8', errors='replace')
+                    result_data['type'] = 'repeater_sensor_login'
+                elif sub_type in (0x01, 0x02, 0x03):
+                    names = {0x01: 'regions', 0x02: 'owner_info', 0x03: 'basic'}
+                    result_data['type'] = 'anon_request'
+                    result_data['anon_request_type'] = sub_type
+                    result_data['anon_request_name'] = names[sub_type]
+                    if len(decrypted_bytes) >= 6:
+                        reply_path_len = decrypted_bytes[5]
+                        hash_size = (reply_path_len >> 6) + 1
+                        hop_count = reply_path_len & 0x3F
+                        result_data['reply_path_len_byte'] = reply_path_len
+                        if hash_size == 4 or hop_count * hash_size > 64:
+                            result_data['error'] = f'Invalid reply path length byte 0x{reply_path_len:02x}'
+                        else:
+                            path_bytes = decrypted_bytes[6:6 + hop_count * hash_size]
+                            result_data['reply_path_hash_size'] = hash_size
+                            result_data['reply_path'] = [
+                                bytes_to_hex(path_bytes[i:i + hash_size])
+                                for i in range(0, len(path_bytes), hash_size)
+                            ]
+                            if len(path_bytes) < hop_count * hash_size:
+                                result_data['error'] = 'Reply path truncated'
                     else:
-                        # Not a valid request type - likely repeater/sensor login
-                        # Repeater/Sensor login: timestamp(4) + password(null-terminated string)
-                        # Byte 4 is the start of the password string
-                        password_bytes = decrypted_bytes[4:]
-                        try:
-                            password = password_bytes.decode('utf-8')
-                            null_index = password.find('\0')
-                            if null_index >= 0:
-                                password = password[:null_index]
-                            result_data['password'] = password
-                            result_data['type'] = 'repeater_sensor_login'
-                        except UnicodeDecodeError:
-                            # If it's not valid UTF-8, might still be a request with invalid type
-                            # or corrupted data - try as request anyway
-                            result_data['request_type'] = request_type_byte
-                            result_data['request_data'] = decrypted_bytes[5:] if len(decrypted_bytes) > 5 else b''
-                            result_data['type'] = 'request'
+                        result_data['error'] = 'Missing reply path length'
                 else:
-                    # Too short - can't determine
-                    result_data['raw'] = bytes_to_hex(decrypted_bytes)
+                    result_data['raw'] = bytes_to_hex(decrypted_bytes[4:])
                     result_data['type'] = 'unknown'
 
             return DecryptionResult(
@@ -1201,53 +1178,44 @@ class ChannelCrypto:
             DecryptionResult with decrypted data (timestamp, flags, data)
         """
         try:
-            # Convert hex strings to byte arrays
-            channel_key_16 = hex_to_bytes(channel_key)
+            channel_key_full = hex_to_bytes(channel_key)
+            if len(channel_key_full) < 16:
+                return DecryptionResult(success=False, error=f'Channel key too short: {len(channel_key_full)} bytes (need at least 16 bytes)')
+
+            # Same scheme as GroupText: AES-128 key = first 16 bytes; HMAC key = those 16 bytes + 16 zero bytes
+            channel_key_16 = channel_key_full[:16]
             mac_bytes = hex_to_bytes(cipher_mac)
+            channel_secret = channel_key_16 + bytes(16)
 
-            # MeshCore uses 32-byte channel secret: 16-byte key + 16 zero bytes
-            channel_secret = bytearray(32)
-            channel_secret[:16] = channel_key_16
-            # Rest are already zero
-
-            # Step 1: Verify HMAC-SHA256 using full 32-byte channel secret
             ciphertext_bytes = hex_to_bytes(ciphertext)
-
-            h = hmac.new(channel_secret, ciphertext_bytes, hashlib.sha256)
-            calculated_mac_bytes = h.digest()
-            calculated_mac_first2 = calculated_mac_bytes[:2]
-
-            if calculated_mac_first2[0] != mac_bytes[0] or calculated_mac_first2[1] != mac_bytes[1]:
+            calculated_mac = hmac.new(channel_secret, ciphertext_bytes, hashlib.sha256).digest()[:2]
+            if calculated_mac != mac_bytes[:2]:
                 return DecryptionResult(success=False, error='MAC verification failed')
 
-            # Step 2: Decrypt using AES-128 ECB with first 16 bytes of channel secret
-            key_bytes = hex_to_bytes(channel_key)
+            decrypted_bytes = AES.new(channel_key_16, AES.MODE_ECB).decrypt(ciphertext_bytes)
 
-            cipher = AES.new(key_bytes, AES.MODE_ECB)
-            decrypted_bytes = cipher.decrypt(ciphertext_bytes)
-
-            if not decrypted_bytes or len(decrypted_bytes) < 5:
+            # Firmware layout (BaseChatMesh::sendGroupData): data_type(uint16 LE) + data_len(1) + data
+            if len(decrypted_bytes) < 3:
                 return DecryptionResult(success=False, error='Decrypted content too short')
 
-            # Parse MeshCore format: timestamp(4) + flags(1) + data blob
-            timestamp = (
-                decrypted_bytes[0] |
-                (decrypted_bytes[1] << 8) |
-                (decrypted_bytes[2] << 16) |
-                (decrypted_bytes[3] << 24)
-            )
+            data_type = decrypted_bytes[0] | (decrypted_bytes[1] << 8)
+            data_len = decrypted_bytes[2]
+            available = decrypted_bytes[3:]
+            data_blob = available[:data_len]  # anything past data_len is AES zero padding
 
-            flags = decrypted_bytes[4]
-            data_blob = decrypted_bytes[5:]
+            result_data = {
+                'data_type': data_type,
+                'data_type_hex': f'0x{data_type:04x}',
+                'data_type_name': get_group_data_type_name(data_type),
+                'data_len': data_len,
+                'data': data_blob,
+            }
+            if data_len > len(available):
+                result_data['error'] = (
+                    f'data_len {data_len} exceeds decrypted content ({len(available)} bytes)'
+                )
 
-            return DecryptionResult(
-                success=True,
-                data={
-                    'timestamp': timestamp,
-                    'flags': flags,
-                    'data': data_blob
-                }
-            )
+            return DecryptionResult(success=True, data=result_data)
         except Exception as error:
             error_msg = str(error) if isinstance(error, Exception) else 'Decryption failed'
             return DecryptionResult(success=False, error=error_msg)

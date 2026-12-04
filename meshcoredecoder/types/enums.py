@@ -67,3 +67,30 @@ class RequestType(Enum):
     GetAccessList = 0x05
     GetNeighbours = 0x06
     GetOwnerInfo = 0x07
+    SubscribeTelemetry = 0x08    # subscribe to telemetry push (sensor nodes)
+    UnsubscribeTelemetry = 0x09  # unsubscribe from telemetry push (sensor nodes)
+
+    @classmethod
+    def _missing_(cls, value):
+        """Keep unknown request type bytes instead of failing or guessing a type."""
+        if isinstance(value, int) and 0 <= value <= 0xFF:
+            member = object.__new__(cls)
+            member._value_ = value
+            member._name_ = f'Unknown_0x{value:02X}'
+            return member
+        return None
+
+
+class AnonRequestType(Enum):
+    """Non-login ANON_REQ sub-types (byte after timestamp). See simple_repeater/MyMesh.cpp."""
+    Regions = 0x01
+    OwnerInfo = 0x02
+    Basic = 0x03  # remote clock / basic status
+
+
+class TextType(Enum):
+    """txt_type (upper 6 bits of the TXT_MSG flags byte). See TxtDataHelpers.h."""
+    Plain = 0x00
+    CliData = 0x01
+    SignedPlain = 0x02
+    CliCommand = 0x03  # v1.18+

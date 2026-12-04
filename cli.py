@@ -92,8 +92,9 @@ def show_payload_details(payload):
             loc = advert.app_data['location']
             print(f'{bold("Location:")} {loc["latitude"]}, {loc["longitude"]}')
 
-        if advert.app_data.get('battery_voltage') is not None:
-            print(f'{bold("Battery Voltage:")} {advert.app_data["battery_voltage"]} V')
+        for key, label in (('feature1', 'Feature 1'), ('feature2', 'Feature 2')):
+            if advert.app_data.get(key) is not None:
+                print(f'{bold(label + ":")} {advert.app_data[key]} (0x{advert.app_data[key]:04x})')
 
         print(f'{bold("Timestamp:")} {datetime.fromtimestamp(advert.timestamp).isoformat()}')
         print(f'{bold("Signature:")} {advert.signature}')
@@ -116,8 +117,9 @@ def show_payload_details(payload):
         if advert.app_data.get('location'):
             loc = advert.app_data['location']
             print(f'  {bold("Location:")} {loc["latitude"]}, {loc["longitude"]}')
-        if advert.app_data.get('battery_voltage') is not None:
-            print(f'  {bold("Battery Voltage:")} {advert.app_data["battery_voltage"]} V')
+        for key, label in (('feature1', 'Feature 1'), ('feature2', 'Feature 2')):
+            if advert.app_data.get(key) is not None:
+                print(f'  {bold(label + ":")} {advert.app_data[key]} (0x{advert.app_data[key]:04x})')
 
     elif payload_type == PayloadType.GroupText:
         group_text = payload
@@ -524,8 +526,9 @@ def show_payload_details(payload):
 
             txt_type_names = {
                 0: 'Plain Text',
-                1: 'CLI Command',
-                2: 'Signed Plain Text'
+                1: 'CLI Data',
+                2: 'Signed Plain Text',
+                3: 'CLI Command'
             }
             txt_type_name = txt_type_names.get(txt_type, f'Unknown ({txt_type})')
 
@@ -571,12 +574,15 @@ def show_payload_details(payload):
                 if decrypted.get('password'):
                     print(f'{bold("Password:")} {"*" * len(decrypted["password"])}')
 
-            elif req_type == 'request':
-                print(f'\n{bold("📋 Request Type:")} Regular Request')
-                if decrypted.get('request_type') is not None:
-                    print(f'{bold("Request Type:")} 0x{decrypted["request_type"]:02x}')
-                if decrypted.get('request_data'):
-                    print(f'{bold("Request Data:")} {bytes_to_hex(decrypted["request_data"])[:64]}...')
+            elif req_type == 'anon_request':
+                names = {'regions': 'Regions', 'owner_info': 'Owner Info', 'basic': 'Clock/Basic Status'}
+                name = names.get(decrypted.get('anon_request_name'), decrypted.get('anon_request_name'))
+                print(f'\n{bold("📋 Request Type:")} {name} (0x{decrypted["anon_request_type"]:02x})')
+                if decrypted.get('reply_path') is not None:
+                    reply_path = decrypted['reply_path']
+                    print(f'{bold("Reply Path:")} {" → ".join(reply_path) if reply_path else "(direct)"}')
+                if decrypted.get('error'):
+                    print(f'{bold("⚠️ Error:")} {decrypted["error"]}')
 
             else:
                 print(f'\n{bold("Request Type:")} {req_type}')
@@ -641,8 +647,10 @@ def show_payload_details(payload):
         if group_data.decrypted:
             print(f'{bold("🔓 Decrypted Datagram:")}')
             decrypted = group_data.decrypted
-            print(f'{bold("Timestamp:")} {datetime.fromtimestamp(decrypted.get("timestamp", 0)).isoformat()}')
-            print(f'{bold("Flags:")} 0x{decrypted.get("flags", 0):02x}')
+            print(f'{bold("Data Type:")} {decrypted.get("data_type_hex")} ({decrypted.get("data_type_name")})')
+            print(f'{bold("Data Length:")} {decrypted.get("data_len")} bytes')
+            if decrypted.get('error'):
+                print(f'{bold("⚠️ Error:")} {decrypted["error"]}')
 
             data_blob = decrypted.get('data', b'')
             if data_blob:
@@ -650,7 +658,10 @@ def show_payload_details(payload):
                 data_hex = bytes_to_hex(data_blob) if isinstance(data_blob, bytes) else str(data_blob)
                 print(f'{bold("Data:")} {data_hex[:64]}...')
         else:
-            print('🔒 Encrypted (no key available)')
+            if getattr(group_data, 'decryption_error', None):
+                print(f'🔒 {bold("Decryption failed:")} {group_data.decryption_error}')
+            else:
+                print('🔒 Encrypted (no key available)')
             print(f'{bold("Ciphertext:")} {group_data.ciphertext[:32]}...')
 
     elif payload_type == PayloadType.Ack:
@@ -663,6 +674,23 @@ def show_payload_details(payload):
             print(f'{bold("Description:")} CRC checksum of message timestamp, text, and sender pubkey')
         except ValueError:
             print(f'{bold("Checksum:")} {ack.checksum}')
+        if getattr(ack, 'extended_attempt', None) is not None:
+            print(f'{bold("Extended Attempt:")} {ack.extended_attempt}')
+        if getattr(ack, 'random_byte', None) is not None:
+            print(f'{bold("Random Byte:")} 0x{ack.random_byte:02x}')
+        if getattr(ack, 'extra_data', None):
+            print(f'{bold("Extra Data:")} {ack.extra_data}')
+
+    elif payload_type == PayloadType.Multipart:
+        multipart = payload
+        inner_name = get_payload_type_name(PayloadType(multipart.inner_type))
+        print(f'{bold("Remaining Packets:")} {multipart.remaining}')
+        print(f'{bold("Inner Type:")} {inner_name} (0x{multipart.inner_type:x})')
+        if multipart.inner_decoded is not None:
+            print(f'\n{bold("--- Inner Payload ---")}')
+            show_payload_details(multipart.inner_decoded)
+        elif multipart.inner_payload_hex:
+            print(f'{bold("Inner Payload:")} {multipart.inner_payload_hex}')
 
     elif payload_type == PayloadType.Trace:
         trace = payload
@@ -670,6 +698,7 @@ def show_payload_details(payload):
         print(f'{bold("Auth Code:")} {trace.auth_code}')
         if trace.flags is not None:
             print(f'{bold("Flags:")} 0x{trace.flags:02x}')
+        print(f'{bold("Path Hash Size:")} {getattr(trace, "path_hash_size", 1)} byte(s)')
 
         # Show path hashes if available
         if trace.path_hashes and len(trace.path_hashes) > 0:

@@ -10,6 +10,7 @@ from .response import ResponsePayloadDecoder
 from .anon_request import AnonRequestPayloadDecoder
 from .text_message import TextMessagePayloadDecoder
 from .control import ControlPayloadDecoder
+from .multipart import MultipartPayloadDecoder
 
 __all__ = [
     'AckPayloadDecoder',
@@ -23,4 +24,5 @@ __all__ = [
     'AnonRequestPayloadDecoder',
     'TextMessagePayloadDecoder',
     'ControlPayloadDecoder',
+    'MultipartPayloadDecoder',
 ]

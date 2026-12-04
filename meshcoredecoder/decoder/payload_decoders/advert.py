@@ -152,25 +152,25 @@ class AdvertPayloadDecoder:
 
                 offset += 8
 
-            # Feature1 data (battery voltage in mV) - if HasFeature1 flag is set
-            if flags & AdvertFlags.HasFeature1.value and len(payload) >= offset + 2:
-                battery_voltage_mv = AdvertPayloadDecoder._read_uint16_le(payload, offset)
-                advert.app_data['battery_voltage'] = battery_voltage_mv/1000
+            # Feature 1 / Feature 2: uint16 LE each, reserved for future use in firmware (ADV_FEAT*_MASK)
+            for flag, key, label in (
+                (AdvertFlags.HasFeature1, 'feature1', 'Feature 1'),
+                (AdvertFlags.HasFeature2, 'feature2', 'Feature 2'),
+            ):
+                if flags & flag.value and len(payload) >= offset + 2:
+                    value = AdvertPayloadDecoder._read_uint16_le(payload, offset)
+                    advert.app_data[key] = value
 
-                if options.get('include_segments'):
-                    segments.append(PayloadSegment(
-                        name='Battery Voltage (feat1)',
-                        description=f'Battery voltage: {battery_voltage_mv/1000} V',
-                        start_byte=segment_offset + offset,
-                        end_byte=segment_offset + offset + 1,
-                        value=bytes_to_hex(payload[offset:offset + 2])
-                    ))
+                    if options.get('include_segments'):
+                        segments.append(PayloadSegment(
+                            name=label,
+                            description=f'{label} (reserved): {value} (0x{value:04x})',
+                            start_byte=segment_offset + offset,
+                            end_byte=segment_offset + offset + 1,
+                            value=bytes_to_hex(payload[offset:offset + 2])
+                        ))
 
-                offset += 2
-
-            # Skip feature2 field for now (HasFeature2)
-            if flags & AdvertFlags.HasFeature2.value:
-                offset += 2
+                    offset += 2
 
             # Name data (if HasName flag is set)
             if flags & AdvertFlags.HasName.value and len(payload) > offset:
