@@ -6,7 +6,7 @@ MIT License
 Main entry point for the MeshCore decoder Python port
 """
 
-__version__ = "0.3.2"
+__version__ = "0.4.0"
 
 # Main decoder
 from meshcoredecoder.decoder.packet_decoder import MeshCorePacketDecoder
