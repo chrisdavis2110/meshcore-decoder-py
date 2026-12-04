@@ -5,7 +5,7 @@ MIT License
 Response payload decoder with decryption support
 """
 
-from typing import Optional, Dict, Any, List, Union
+from typing import Optional, Dict, Any, List, Tuple, Union
 from ...types.payloads import ResponsePayload, NeighborEntry
 from ...types.packet import PayloadSegment
 from ...types.enums import PayloadType, PayloadVersion
@@ -18,7 +18,7 @@ from ...crypto.channel_crypto import ChannelCrypto
 
 class ResponsePayloadDecoder:
     @staticmethod
-    def _parse_neighbors(decrypted_bytes: bytes, content_offset: int) -> tuple[list, Optional[int]]:
+    def _parse_neighbors(decrypted_bytes: bytes, content_offset: int) -> Tuple[List, Optional[int]]:
         """
         Parse neighbor entries from decrypted bytes.
 
